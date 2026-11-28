@@ -817,6 +817,61 @@ test('SP v20 absent optional task fields do not falsely block exact unchanged ta
   assert.equal(anchor.notionStatus,'Not started');
   assert.equal(anchor.spDone,false);
 });
+test('copying a Notion-linked SP task repairs inherited marker and exports an independent same-title Notion page',async()=>{
+  const x=sample();
+  x.projects=[];
+  x.tasks=[{...x.tasks[1],projects:[],parents:[]}];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  const marker=run('alfGraphMarker',child);
+  x.spActive=[
+    {id:'original',title:'Child A',projectId:'INBOX_PROJECT',
+      created:100,notes:marker,isDone:false,subTaskIds:[]},
+    {id:'copy',title:'Child A',projectId:'INBOX_PROJECT',
+      created:200,notes:'Some user notes\n'+marker,isDone:false,subTaskIds:[]}
+  ];
+  const f=fixture(x);
+  f.saved.set(run('alfGraphTaskLinkKey',child),JSON.stringify({
+    version:1,notionId:child,spId:'original'}));
+  const before=await run('alfGraphPlan',f.api,x);
+  assert.equal(before.links.tasks.size,0,'the duplicate claim blocks even the original');
+  assert.equal(before.exportsTasks.length,0,'the clone inherited an existing identity');
+  const secrets=new Map([
+    ['alf-auto-graph-local-enabled-v1','enabled'],
+    ['alf-auto-graph-cutover-v1',JSON.stringify({version:1,sinceMs:150})]
+  ]);
+  f.api.getSecret=async k=>secrets.get(k)||null;
+  f.api.setSecret=async(k,v)=>secrets.set(k,v);
+  const inventory=async()=>({...x,spActive:f.tasks.map(t=>({...t}))});
+  const engine=run('alfCreateAutoGraphSync',f.api,{inventory});
+  const res=await engine.runOnce();
+  assert.equal(res.errors,0);
+  assert.equal(res.copiedMarkers.repaired,1);
+  assert.equal(f.tasks[0].notes,marker,'the original identity is unchanged');
+  assert.ok(f.tasks[1].notes.startsWith('Some user notes\n'),
+    'human notes are retained when the copy gets a new Notion identity');
+  assert.equal(f.tasks[1].notes.includes(marker),false);
+  const posts=f.events.filter(e=>e[0]==='notion'&&e[2]==='POST');
+  assert.equal(posts.length,1);
+  assert.equal(posts[0][3].properties['المصدر'].title[0].text.content,'Child A');
+  const copiedIntent=JSON.parse(f.saved.get('alf-graph-task-export-v1-copy'));
+  assert.equal(copiedIntent.status,'committed');
+  assert.notEqual(copiedIntent.notionId,child);
+  assert.ok(f.tasks[1].notes.includes(run('alfGraphMarker',copiedIntent.notionId)));
+  const again=await engine.runOnce();
+  assert.equal(again.copiedMarkers.repaired,0);
+  assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='POST').length,1,
+    'a second full graph cycle never creates a duplicate Notion page');
+});
+test('a copied-looking marker without a verified older original stays untouched',async()=>{
+  const x=sample();
+  x.projects=[];x.tasks=[{...x.tasks[1],projects:[],parents:[]}];
+  x.spActive=[{id:'only-copy',title:'Something',created:200,
+    projectId:'INBOX_PROJECT',notes:run('alfGraphMarker',child)}];
+  const f=fixture(x);
+  const result=await run('alfGraphRepairCopiedMarkers',f.api,x,150);
+  assert.equal(result.repaired,0);
+  assert.equal(f.events.filter(e=>e[0]==='updateTask').length,0);
+});
 test('enabled automatic engine exports the newest eligible SP Inbox task without a manual button',async()=>{
   const x=sample();
   x.projects=[];x.tasks=[];
@@ -842,6 +897,32 @@ test('enabled automatic engine exports the newest eligible SP Inbox task without
   const next=await engine.runOnce();
   assert.equal(next.written,0);
   assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='POST').length,1);
+});
+test('an SP task created during the graph cooldown is queued and exported on the next allowed pulse',async()=>{
+  const x=sample();
+  x.projects=[];x.tasks=[];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  const f=fixture(x);
+  const secrets=new Map([
+    ['alf-auto-graph-local-enabled-v1','enabled'],
+    ['alf-auto-graph-cutover-v1',JSON.stringify({version:1,sinceMs:100})]
+  ]);
+  f.api.getSecret=async k=>secrets.get(k)||null;
+  f.api.setSecret=async(k,v)=>secrets.set(k,v);
+  const inv=async()=>({...x,spActive:f.tasks.map(t=>({...t}))});
+  const engine=run('alfCreateAutoGraphSync',f.api,{inventory:inv,
+    probe:async()=>null,localCooldownMs:20,intervalMs:1000000});
+  await engine.heartbeat(true);
+  f.tasks.push({id:'created-during-cooldown',title:'My new task',
+    created:200,projectId:'INBOX_PROJECT',notes:'',isDone:false,
+    subTaskIds:[],timeSpent:0,timeEstimate:0});
+  await engine.heartbeat(true);
+  assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='POST').length,0);
+  await new Promise(resolve=>setTimeout(resolve,30));
+  await engine.heartbeat();
+  assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='POST').length,1,
+    'queued local change bypasses the Notion-only edit signature');
+  assert.equal(JSON.parse(f.saved.get('alf-graph-task-export-v1-created-during-cooldown')).status,'committed');
 });
 test('automatic graph activation never imports years of pre-existing records',async()=>{
   const x=sample();

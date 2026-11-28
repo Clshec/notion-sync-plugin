@@ -1,5 +1,9 @@
 # Alf Notion Super Productivity
 
+### v0.40.13 — copied Super Productivity tasks export as independent Notion tasks
+
+Super Productivity duplicates the original Notion page identity marker when a linked task is copied. The sync previously skipped the copy and could temporarily treat even the original as conflicting. A narrowly scoped repair now verifies the original independently saved link and the copy's newer native identity, strips only the inherited internal marker from the copy's notes (preserving user notes and the original task), and exports the new task as its own page in the existing Notion board. A persisted provenance record allows a verified copy to retain the original title without unsafe title-based linking. A local task-create/edit event missed during an in-flight graph scan or its brief cooldown is queued for the next eligible scan rather than lost to the Notion-only probe. No user interaction, additional database or server required.
+
 ### v0.40.12 — independent 10-second Notion status polling
 
 Notion task status updates no longer have to wait for the full project/task graph refresh, which can take several minutes. A separate, non-overlapping ten-second poll reads recently modified original board records, verifies existing Notion↔SP IDs and the persisted three-way baseline, and applies only completion/reopening changes after a fresh identity and state check. Other Notion statuses remain preserved in the original board; SP's native completion is binary. Bounded, non-sensitive local diagnostics report polling results. The comprehensive graph still handles task/project discovery and long offline periods. No extra Notion databases, settings, server or user clicks.

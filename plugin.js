@@ -771,6 +771,8 @@ async function alfStoreAutoStatus(api,flow,stats) {
     await api.persistDataSynced(JSON.stringify({version:1,
       checkedAt:record.checkedAt,phase:stats.phase||'unknown',
       failureStage:stats.failureStage||null,
+      copiedMarkers:stats.copiedMarkers||null,
+      exports:stats.exportStats||null,
       status:stats.statusStats||null,outcome:record.outcome,
       counts:record.counts}), 'alf-graph-diagnostics-v1');
   }
@@ -1836,6 +1838,83 @@ function alfGraphTaskClaim(t,id) {
   return notes.split(/\s+/).some(v=>v.startsWith('alf-notion-page-id:')&&
     alfGraphId(v.slice('alf-notion-page-id:'.length))===id);
 }
+// Copying an SP task also copies its notes. The imported Notion identity in
+// those notes belongs ONLY to the original SP task: treating the duplicate
+// claim as an identity makes BOTH tasks ineligible for reconciliation, and
+// silently prevents the copy from being exported as a new Notion page.
+// Strip that internal marker only after independently verifying the original
+// owner via its persisted exact link. Never strip a free-form user note or
+// permit a previous ambiguous POST to be retried.
+async function alfGraphRepairCopiedMarkers(api,inventory,sinceMs,options={}){
+  const result={repaired:0,skipped:0,conflicts:0,errors:0};
+  if(typeof api.updateTask!=='function'||
+     typeof api.loadSyncedData!=='function'||
+     typeof api.getTasks!=='function')return {...result,errors:1};
+  const max=Number.isInteger(options.maxWrites)&&options.maxWrites>0?
+    Math.min(options.maxWrites,8):3;
+  const all=[...inventory.spActive,...inventory.spArchive];
+  const byId=new Map(all.filter(t=>t&&typeof t.id==='string')
+    .map(t=>[t.id,t]));
+  const claims=new Map();
+  for(const task of all){
+    if(!task||typeof task.notes!=='string')continue;
+    const markers=task.notes.split(/\r?\n/).map(s=>s.trim())
+      .filter(s=>s.startsWith('alf-notion-page-id:'));
+    if(markers.length!==1)continue;
+    const nid=alfGraphId(markers[0].slice('alf-notion-page-id:'.length));
+    if(!nid||markers[0]!==alfGraphMarker(nid))continue;
+    if(!claims.has(nid))claims.set(nid,[]);
+    claims.get(nid).push(task);
+  }
+  const knownPages=new Set(inventory.tasks.map(t=>t.id));
+  for(const [nid,claimants] of claims){
+    if(result.repaired>=max)break;
+    if(claimants.length<2||!knownPages.has(nid))continue;
+    let link;
+    try{
+      const raw=await alfGraphExistingTaskLink(api,nid);
+      link=raw?JSON.parse(raw):null;
+    }catch(_){result.errors++;continue;}
+    const owner=link&&link.version===1&&
+      alfGraphId(link.notionId)===nid&&
+      claimants.find(t=>t.id===link.spId);
+    if(!owner){result.conflicts++;continue;}
+    for(const copy of claimants){
+      if(result.repaired>=max)break;
+      if(copy.id===owner.id)continue;
+      if(!inventory.spActive.some(t=>t.id===copy.id)||
+         !Number.isSafeInteger(copy.created)||copy.created<sinceMs||
+         !Number.isSafeInteger(owner.created)||copy.created<=owner.created||
+         copy.isRepeat||copy.repeatCfgId){result.skipped++;continue;}
+      const intent=await api.loadSyncedData(
+        ALF_GRAPH_TASK_INTENT_PREFIX+copy.id);
+      if(intent){result.conflicts++;continue;}
+      const lines=copy.notes.split(/\r?\n/);
+      const marker=alfGraphMarker(nid);
+      const idx=lines.findIndex(line=>line.trim()===marker);
+      if(idx<0){result.conflicts++;continue;}
+      const clean=lines.filter((_,i)=>i!==idx).join('\n');
+      try{
+        const current=await api.getTasks();
+        const live=current.filter(t=>t.id===copy.id);
+        const original=byId.get(owner.id);
+        if(live.length!==1||live[0].notes!==copy.notes||
+           !original||!alfGraphTaskClaim(original,nid)){
+          result.conflicts++;continue;
+        }
+        await api.updateTask(copy.id,{notes:clean});
+        const after=(await api.getTasks()).find(t=>t.id===copy.id);
+        if(!after||after.notes!==clean){result.errors++;continue;}
+        await api.persistDataSynced(JSON.stringify({version:1,
+          status:'committed',spId:copy.id,created:copy.created,
+          originalSpId:owner.id,originalNotionId:nid}),
+          ALF_GRAPH_COPY_REPAIR_PREFIX+copy.id);
+        result.repaired++;
+      }catch(_){result.errors++;}
+    }
+  }
+  return result;
+}
 function alfGraphSignature(plan){
   return JSON.stringify({projects:plan.projects,tasks:plan.tasks,
     exportsProjects:plan.exportsProjects,exportsTasks:plan.exportsTasks,
@@ -1993,7 +2072,24 @@ async function alfGraphPlan(api,inventory){
         (actions.projects.find(p=>p.id===t.projects[0])||{}).adoptSpId;
       return candidate===sp.projectId;
     });
-    if(possibleNotion){skipped.conflicts++;continue;}
+    if(possibleNotion){
+      // A verified SP copy deliberately retains the same title as its
+      // original. Its independent persisted copy provenance, NOT a title
+      // guess, allows exporting that distinct native task exactly once.
+      let verifiedCopy=false;
+      try{
+        const copyRaw=await api.loadSyncedData(
+          ALF_GRAPH_COPY_REPAIR_PREFIX+sp.id);
+        const proof=copyRaw?JSON.parse(copyRaw):null;
+        verifiedCopy=!!(proof&&proof.version===1&&
+          proof.status==='committed'&&proof.spId===sp.id&&
+          Number.isSafeInteger(proof.created)&&proof.created===sp.created&&
+          tasks.some(t=>t.id===proof.originalNotionId)&&
+          active.some(t=>t.id===proof.originalSpId&&
+            alfGraphTaskClaim(t,proof.originalNotionId)));
+      }catch(_){verifiedCopy=false;}
+      if(!verifiedCopy){skipped.conflicts++;continue;}
+    }
     if(sp.parentId){
       const parent=spActive.find(t=>t.id===sp.parentId);
       if(!parent||parent.projectId!==sp.projectId||parent.parentId){
@@ -2171,6 +2267,7 @@ async function alfGraphApplyLocal(api,inventory,plan,options={}) {
 // BEFORE POST; on timeout/unknown response never retry it automatically.
 const ALF_GRAPH_PROJECT_INTENT_PREFIX='alf-graph-project-export-v1-';
 const ALF_GRAPH_TASK_INTENT_PREFIX='alf-graph-task-export-v1-';
+const ALF_GRAPH_COPY_REPAIR_PREFIX='alf-graph-copy-repair-v1-';
 const ALF_GRAPH_STATUS_ANCHOR_PREFIX='alf-graph-status-v1-';
 const ALF_GRAPH_TIME_ANCHOR_PREFIX='alf-graph-time-v1-';
 const ALF_GRAPH_PROJECT_TITLE_ANCHOR_PREFIX='alf-graph-project-title-v1-';
@@ -3293,7 +3390,9 @@ function alfCreateAutoGraphSync(api,options={}){
   const inventoryFn=options.inventory||alfGraphInventory;
   const probeFn=options.probe||alfGraphQuickProbe;
   const fullRefreshMs=options.fullRefreshMs||2*60*1000;
+  const localCooldownMs=options.localCooldownMs??15000;
   let timer=null,inflight=false,previous=0,lastFull=0,probeSignature;
+  let pendingLocalChange=false;
   let drainingHistoricalBackfill=false;
   async function runOnce(){
     const result={enabled:false,processed:0,written:0,skipped:0,
@@ -3308,7 +3407,15 @@ function alfCreateAutoGraphSync(api,options={}){
          !Number.isSafeInteger(cutoff.sinceMs))
         throw new Error('Enable graph with a safe initial baseline');
        result.phase='inventory';
-       const inventory=await inventoryFn(api);
+       let inventory=await inventoryFn(api);
+       result.phase='copied-markers';
+       const repairedCopies=await alfGraphRepairCopiedMarkers(api,
+         inventory,cutoff.sinceMs,{maxWrites:3});
+       result.copiedMarkers=repairedCopies;
+       if(repairedCopies.repaired>0){
+         result.phase='re-inventory';
+         inventory=await inventoryFn(api);
+       }
       const projectBaselineRaw=await api.loadSyncedData(
         'alf-graph-sp-projects-at-connect-v1');
       let spProjectIdsBefore=null;
@@ -3350,6 +3457,10 @@ function alfCreateAutoGraphSync(api,options={}){
         {projects:0,tasks:0,skipped:1,pending:0,errors:0,blocked:1}:
         await alfGraphApplyRemote(api,postLocalInventory,
           newPostLocalPlan,upper,{maxWrites:1,preferNewest:true});
+       result.exportStats={eligible:newPostLocalPlan.exportsTasks.length,
+         exported:remote.tasks,pending:remote.pending||0,
+         blocked:remote.blocked||0,skipped:remote.skipped||0,
+         reasons:remote.reasons||{}};
        result.phase='statuses';
        const statuses=await alfWithStatusReconcileLock(()=>
          alfGraphSyncStatuses(api,postLocalInventory,postLocalPlan));
@@ -3372,7 +3483,7 @@ function alfCreateAutoGraphSync(api,options={}){
         {written:0,pending:0,errors:0};
       result.processed=postLocalPlan.projects.length+postLocalPlan.tasks.length+
         postLocalPlan.exportsProjects.length+postLocalPlan.exportsTasks.length;
-      result.written=local.projects+local.tasks+
+       result.written=repairedCopies.repaired+local.projects+local.tasks+
         remote.projects+remote.tasks+statuses.written+statuses.updated+pomo.written+
         time.written+projectTitles.updatedSp+projectTitles.writtenNotion+
         planning.updatedSp+planning.writtenNotion+
@@ -3383,7 +3494,8 @@ function alfCreateAutoGraphSync(api,options={}){
       result.conflicts=postLocalPlan.skipped.conflicts+statuses.conflicts+
         time.conflicts+projectTitles.conflicts+planning.conflicts+
         taskProjects.conflicts+(remote.blocked||0);
-       result.errors=local.errors+remote.errors+statuses.errors+pomo.errors+
+       result.errors=repairedCopies.errors+local.errors+remote.errors+
+         statuses.errors+pomo.errors+
         time.errors+projectTitles.errors+planning.errors+
         taskProjects.errors;
        result.phase='complete';
@@ -3392,21 +3504,28 @@ function alfCreateAutoGraphSync(api,options={}){
     return result;
   }
   async function heartbeat(force=false){
+    // A native TASK_CREATED event can arrive while the full graph is busy or
+    // during its cooldown. Retain it until a later five-second pulse instead
+    // of discarding the event and waiting for the Notion-only probe timeout.
+    if(force)pendingLocalChange=true;
     if(inflight)return;
     // Disabled checks must not reset the cooldown; the first newly enabled
     // cycle should start without a ten-minute delay.
     if(typeof api.getSecret!=='function' ||
        await api.getSecret(ALF_GRAPH_AUTO_KEY)!=='enabled'){
       previous=0;lastFull=0;probeSignature=undefined;
-      drainingHistoricalBackfill=false;return;
+      drainingHistoricalBackfill=false;pendingLocalChange=false;return;
     }
-    if(!force&&Date.now()-previous<intervalMs)return;
+    if(!pendingLocalChange&&Date.now()-previous<intervalMs)return;
     // A long full scan must not be repeated continuously by every
     // taskUpdate emitted while SP's timer is ticking.
-    if(force&&lastFull&&Date.now()-lastFull<15000)return;
+    if(pendingLocalChange&&lastFull&&
+       Date.now()-lastFull<localCooldownMs)return;
+    const localChangePending=pendingLocalChange;
+    pendingLocalChange=false;
     inflight=true;previous=Date.now();
     try{
-      if(!force&&!drainingHistoricalBackfill&&lastFull&&
+      if(!localChangePending&&!drainingHistoricalBackfill&&lastFull&&
          Date.now()-lastFull<fullRefreshMs){
         let changed;
         try{
@@ -3424,6 +3543,7 @@ function alfCreateAutoGraphSync(api,options={}){
       const result=await runOnce();
       if(result&&result.enabled){
         lastFull=Date.now();
+        if(result.errors)pendingLocalChange=true;
         // Keep scanning while we make verified native progress; without
         // this, the Notion-only change probe would postpone each batch to
         // the two-minute fallback despite pending historical pages.
