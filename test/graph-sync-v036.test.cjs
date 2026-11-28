@@ -608,6 +608,61 @@ test('status changes on old links beyond the first eight reconcile in both direc
   assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).updated,1);
   assert.equal(f.tasks[23].isDone,false);
 });
+test('fast status polling reconciles exact linked Notion Done and reopening without waiting for full graph',async()=>{
+  const x=sample();
+  x.spActive=[{id:'sp-fast',notes:'alf-notion-page-id:'+child,
+    title:'Child A',isDone:false,subTaskIds:[]}];
+  const f=fixture(x);
+  f.saved.set('alf-mapping-v2',JSON.stringify(mapping()));
+  f.saved.set(run('alfGraphTaskLinkKey',child),JSON.stringify({
+    version:1,notionId:child,spId:'sp-fast'}));
+  f.saved.set('alf-graph-status-v1-'+child,JSON.stringify({
+    version:1,notionId:child,spId:'sp-fast',sourceId:board,
+    spDone:false,notionStatus:'Not started'}));
+  f.api.getSecret=async k=>k==='alf-auto-graph-local-enabled-v1'?'enabled':
+    k==='alf-notion-token'?'ntn_FAKE_TEST_ONLY':null;
+  const page=row(child,'Child A',['مهمة']);
+  page.properties.Status.status.name='Done';
+  f.api.request=async(uri,opts)=>{
+    if(uri.endsWith('/query'))return {results:[page],has_more:false};
+    if(opts.method==='GET'&&uri.endsWith(child))return page;
+    throw new Error('Unexpected Notion request');
+  };
+  let stats=await run('alfFastStatusRunOnce',f.api,{sinceMs:0});
+  assert.equal(stats.updated,1);
+  assert.equal(stats.errors,0);
+  assert.equal(f.tasks[0].isDone,true);
+  assert.equal(JSON.parse(f.saved.get('alf-graph-status-v1-'+child)).notionStatus,'Done');
+  page.properties.Status.status.name='Not started';
+  stats=await run('alfFastStatusRunOnce',f.api,{sinceMs:0});
+  assert.equal(stats.updated,1);
+  assert.equal(f.tasks[0].isDone,false);
+  assert.equal(JSON.parse(f.saved.get('alf-graph-status-v1-'+child)).spDone,false);
+  page.properties.Status.status.name='In progress';
+  stats=await run('alfFastStatusRunOnce',f.api,{sinceMs:0});
+  assert.equal(stats.updated,0);
+  assert.equal(stats.anchored,1);
+  assert.equal(f.tasks[0].isDone,false);
+});
+test('fast status polling never adopts a marker without an exact independent link',async()=>{
+  const x=sample();
+  x.spActive=[{id:'sp-fast',notes:'alf-notion-page-id:'+child,
+    title:'Child A',isDone:false,subTaskIds:[]}];
+  const f=fixture(x);
+  f.saved.set('alf-mapping-v2',JSON.stringify(mapping()));
+  f.api.getSecret=async k=>k==='alf-auto-graph-local-enabled-v1'?'enabled':
+    k==='alf-notion-token'?'ntn_FAKE_TEST_ONLY':null;
+  const page=row(child,'Child A',['مهمة']);
+  page.properties.Status.status.name='Done';
+  f.api.request=async(uri)=>{
+    assert.ok(uri.endsWith('/query'));
+    return {results:[page],has_more:false};
+  };
+  const stats=await run('alfFastStatusRunOnce',f.api,{sinceMs:0});
+  assert.equal(stats.updated,0);
+  assert.equal(f.tasks[0].isDone,false);
+  assert.equal(f.events.filter(x=>x[0]==='updateTask').length,0);
+});
 test('simultaneous divergent Notion/SP completion changes are a conflict, never overwrite',async()=>{
   const x=sample();
   x.spActive=[{id:'task-linked',notes:'alf-notion-page-id:'+child,isDone:false,

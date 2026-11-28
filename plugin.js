@@ -764,6 +764,16 @@ async function alfStoreAutoStatus(api,flow,stats) {
     outcome:numeric.errors>0?'errors':numeric.conflicts>0?'conflicts':'ok',
     counts:numeric};
   await api.setSecret(ALF_AUTO_STATUS_KEY+flow,JSON.stringify(record));
+  if(flow==='graph'&&stats.phase!=='starting'&&
+      stats.phase!=='disabled'&&
+      typeof api.persistDataSynced==='function'){
+    // Aggregated, locally synced diagnostics; no credentials, task names or IDs.
+    await api.persistDataSynced(JSON.stringify({version:1,
+      checkedAt:record.checkedAt,phase:stats.phase||'unknown',
+      failureStage:stats.failureStage||null,
+      status:stats.statusStats||null,outcome:record.outcome,
+      counts:record.counts}), 'alf-graph-diagnostics-v1');
+  }
 }
 
 const ALF_AUTO_PLAN_FLAG = 'alf-auto-plan-local-enabled-v1';
@@ -2764,6 +2774,173 @@ async function alfGraphSyncStatuses(api,inventory,plan){
   }
   return stats;
 }
+// Short, bounded Notion status polling must not race with the comprehensive
+// graph's three-way status reconciliation over the same persisted baselines.
+let alfStatusReconcileLane=Promise.resolve();
+function alfWithStatusReconcileLock(work){
+  const pending=alfStatusReconcileLane.then(work,work);
+  alfStatusReconcileLane=pending.then(()=>undefined,()=>undefined);
+  return pending;
+}
+// The full graph takes minutes when it needs to examine many projects and
+// tasks. Keep completion and reopening responsive independently of that scan.
+// This path NEVER discovers/adopts a task by title: both its stored exact
+// Notion-to-SP link and SP's page marker must already agree.
+async function alfFastStatusRunOnce(api,options={}){
+  const stats={enabled:false,processed:0,updated:0,anchored:0,conflicts:0,
+    skipped:0,errors:0,pending:0};
+  if(typeof api.getSecret!=='function'||
+     await api.getSecret(ALF_GRAPH_AUTO_KEY)!=='enabled')return stats;
+  stats.enabled=true;
+  const [token,raw]=await Promise.all([
+    api.getSecret('alf-notion-token'),api.loadSyncedData('alf-mapping-v2')]);
+  if(!token)throw new Error('Notion status poll requires connection');
+  const {ids,c}=alfGraphSourceConfig(raw);
+  const now=Number.isFinite(options.now)?options.now:Date.now();
+  const from=Number.isFinite(options.sinceMs)?options.sinceMs:now-3600000;
+  const filter={and:[
+    {timestamp:'last_edited_time',last_edited_time:{
+      on_or_after:new Date(from).toISOString()}},
+    {or:[
+      {property:c.typeProp,multi_select:{contains:'مهمة'}},
+      {property:c.typeProp,multi_select:{contains:'حزمة'}}
+    ]}
+  ]};
+  // Never act on a partial query; a delayed comprehensive scan remains the
+  // fallback after an exceptionally large burst of edits.
+  const pages=await alfGraphAll(api,token,ids.board,filter,500);
+  const [active,archive]=await Promise.all([api.getTasks(),api.getArchivedTasks()]);
+  if(!Array.isArray(active)||!Array.isArray(archive))
+    throw new Error('Native SP status inventory unavailable');
+  const all=[...active,...archive],seenSp=new Set();
+  const supported=['Not started','In progress','Done','Planned','cancelled'];
+  for(const original of pages){
+    try{
+      if(original.in_trash||alfGraphId(original.parent&&
+          original.parent.data_source_id)!==ids.board){stats.skipped++;continue;}
+      const item=alfGraphItem(original,c);
+      if(!item||!supported.includes(item.status)){
+        stats.skipped++;continue;
+      }
+      stats.processed++;
+      const rawLink=await alfGraphExistingTaskLink(api,item.id);
+      if(!rawLink){stats.skipped++;continue;}
+      const link=JSON.parse(rawLink);
+      if(link.version!==1||alfGraphId(link.notionId)!==item.id||
+          typeof link.spId!=='string'||!link.spId||
+          seenSp.has(link.spId)){
+        stats.conflicts++;continue;
+      }
+      seenSp.add(link.spId);
+      const matches=all.filter(t=>t&&t.id===link.spId&&
+        alfGraphTaskClaim(t,item.id)&&!t.repeatCfgId);
+      if(matches.length!==1||
+         Array.isArray(matches[0].subTaskIds)&&matches[0].subTaskIds.length){
+        stats.conflicts++;continue;
+      }
+      const sp=matches[0],done=sp.isDone===true;
+      const key=ALF_GRAPH_STATUS_ANCHOR_PREFIX+item.id;
+      const anchorRaw=await api.loadSyncedData(key);
+      const anchor=anchorRaw?JSON.parse(anchorRaw):null;
+      if(!anchor||anchor.version!==1||anchor.notionId!==item.id||
+          anchor.spId!==link.spId||anchor.sourceId!==ids.board||
+          typeof anchor.spDone!=='boolean'||
+          !supported.includes(anchor.notionStatus)){
+        // The full graph alone may establish an initial trusted baseline.
+        stats.skipped++;continue;
+      }
+      const spChanged=done!==anchor.spDone;
+      const notionChanged=item.status!==anchor.notionStatus;
+      if(!notionChanged){stats.skipped++;continue;}
+      const targetDone=item.status==='Done';
+      if(spChanged){
+        // Either simultaneous edits or SP-only completion: do not override.
+        stats.conflicts++;continue;
+      }
+      if(done!==targetDone){
+        // Re-read the exact source and local task before mutating the SP task.
+        const fresh=await alfGraphRequest(api,token,'/pages/'+item.id);
+        const freshItem=fresh&&fresh.object==='page'&&!fresh.in_trash&&
+          alfGraphId(fresh.id)===item.id&&
+          alfGraphId(fresh.parent&&fresh.parent.data_source_id)===ids.board?
+          alfGraphItem(fresh,c):null;
+        if(!freshItem||freshItem.status!==item.status){
+          stats.conflicts++;continue;
+        }
+        const live=[...(await api.getTasks()),...(await api.getArchivedTasks())]
+          .filter(t=>t&&t.id===link.spId&&alfGraphTaskClaim(t,item.id));
+        if(live.length!==1||live[0].isDone!==done){
+          stats.conflicts++;continue;
+        }
+        await api.updateTask(link.spId,{isDone:targetDone});
+        const after=[...(await api.getTasks()),...(await api.getArchivedTasks())]
+          .filter(t=>t&&t.id===link.spId&&alfGraphTaskClaim(t,item.id));
+        if(after.length!==1||after[0].isDone!==targetDone){
+          stats.errors++;continue; // Never advance an unverified baseline.
+        }
+        stats.updated++;
+      }
+      await api.persistDataSynced(JSON.stringify({...anchor,
+        spDone:targetDone,notionStatus:item.status}),key);
+      stats.anchored++;
+    }catch(_){stats.errors++;}
+  }
+  return stats;
+}
+function alfCreateFastStatusSync(api,options={}){
+  const intervalMs=options.intervalMs??10000;
+  let timer=null,inflight=false,lastSuccess=0,lastDiagnosticAt=0;
+  let lastDiagnosticOutcome='';
+  async function recordDiagnostics(stats,errorKind){
+    const outcome=errorKind||
+      (stats.errors?'errors':stats.conflicts?'conflicts':'ok');
+    if(typeof api.persistDataSynced==='function'&&
+      (!lastDiagnosticAt||Date.now()-lastDiagnosticAt>=60000||
+       outcome!==lastDiagnosticOutcome||stats.updated>0)){
+      await api.persistDataSynced(JSON.stringify({version:1,
+        checkedAt:Date.now(),intervalMs,outcome,
+        enabled:stats.enabled===true,
+        counts:{processed:stats.processed||0,updated:stats.updated||0,
+          anchored:stats.anchored||0,skipped:stats.skipped||0,
+          conflicts:stats.conflicts||0,errors:stats.errors||0}}),
+        'alf-fast-status-diagnostics-v1');
+      lastDiagnosticAt=Date.now();lastDiagnosticOutcome=outcome;
+    }
+  }
+  async function runOnce(){
+    if(inflight)return null;
+    inflight=true;
+    try{
+      const started=Date.now();
+      // Overlap recent windows to tolerate eventual consistency and the app
+      // sleeping. The full graph handles longer offline history.
+      const sinceMs=lastSuccess?Math.min(started-180000,
+        lastSuccess-60000):started-3600000;
+      const stats=await alfWithStatusReconcileLock(()=>
+        alfFastStatusRunOnce(api,{now:started,sinceMs}));
+      if(!stats.enabled)return stats;
+      if(stats.enabled&&!stats.errors)
+        lastSuccess=started;
+      await alfStoreAutoStatus(api,'fast-status',stats);
+      await recordDiagnostics(stats);
+      return stats;
+    }catch(e){
+      const errStats={enabled:true,errors:1};
+      await alfStoreAutoStatus(api,'fast-status',errStats);
+      await recordDiagnostics(errStats,
+        typeof e?.message==='string'&&e.message.includes('Notion')?
+        'notion-request-error':'poll-error');
+      return {errors:1};
+    }finally{inflight=false;}
+  }
+  function start(){
+    if(timer!==null||typeof setInterval!=='function')return;
+    timer=setInterval(()=>{void runOnce();},intervalMs);
+    void runOnce();
+  }
+  function stop(){if(timer!==null)clearInterval(timer);timer=null;}
+  return {runOnce,start,stop};
+}
 // User work time is a cumulative SP timeSpent value, NOT a Pomodoro count.
 // Mirror verified INCREMENTS to the original اللوح / الوقت الفعلي Number.
 // Keep a three-way baseline: a manually edited Notion number always wins.
@@ -3120,7 +3297,7 @@ function alfCreateAutoGraphSync(api,options={}){
   let drainingHistoricalBackfill=false;
   async function runOnce(){
     const result={enabled:false,processed:0,written:0,skipped:0,
-      conflicts:0,errors:0,timeWritten:0};
+      conflicts:0,errors:0,timeWritten:0,phase:'starting'};
     if(typeof api.getSecret!=='function' ||
        await api.getSecret(ALF_GRAPH_AUTO_KEY)!=='enabled')return result;
     result.enabled=true;
@@ -3130,7 +3307,8 @@ function alfCreateAutoGraphSync(api,options={}){
       if(!cutoff||cutoff.version!==1||
          !Number.isSafeInteger(cutoff.sinceMs))
         throw new Error('Enable graph with a safe initial baseline');
-      const inventory=await inventoryFn(api);
+       result.phase='inventory';
+       const inventory=await inventoryFn(api);
       const projectBaselineRaw=await api.loadSyncedData(
         'alf-graph-sp-projects-at-connect-v1');
       let spProjectIdsBefore=null;
@@ -3143,7 +3321,8 @@ function alfCreateAutoGraphSync(api,options={}){
            record.ids.every(id=>typeof id==='string'&&id.length<=120))
           spProjectIdsBefore=new Set(record.ids);
       }
-      const plan=await alfGraphPlan(api,inventory);
+       result.phase='plan';
+       const plan=await alfGraphPlan(api,inventory);
       const newPlan=alfGraphOnlyNewEntities(plan,cutoff.sinceMs,
         {spProjectIdsBefore,includeHistoricalNotion:true});
       // The historical Notion backlog is imported in tiny, idempotent
@@ -3152,13 +3331,16 @@ function alfCreateAutoGraphSync(api,options={}){
       const exportBlocked=[newPlan.exportsProjects,
         newPlan.exportsTasks].some(items=>items.length>40);
       // The export safety guard must not stop reconciliation of existing links.
-      const local=await alfGraphApplyLocal(api,inventory,newPlan,{maxWrites:6});
+       result.phase='local';
+       const local=await alfGraphApplyLocal(api,inventory,newPlan,{maxWrites:6});
       result.backfillPending=Math.max(0,newPlan.projects.length+
         newPlan.tasks.length-local.projects-local.tasks-local.skipped);
       // Re-read both sources after local creates. Never make reverse Notion
       // pages from the pre-write snapshot: a new SP task might have been
       // created as a consequence of this very cycle.
-      const postLocalInventory=await inventoryFn(api);
+       result.phase='post-inventory';
+       const postLocalInventory=await inventoryFn(api);
+       result.phase='post-plan';
       const postLocalPlan=await alfGraphPlan(api,postLocalInventory);
       const newPostLocalPlan=alfGraphOnlyNewEntities(postLocalPlan,
         cutoff.sinceMs,{spProjectIdsBefore,includeHistoricalNotion:true});
@@ -3168,16 +3350,23 @@ function alfCreateAutoGraphSync(api,options={}){
         {projects:0,tasks:0,skipped:1,pending:0,errors:0,blocked:1}:
         await alfGraphApplyRemote(api,postLocalInventory,
           newPostLocalPlan,upper,{maxWrites:1,preferNewest:true});
-      const statuses=await alfGraphSyncStatuses(api,postLocalInventory,
-        postLocalPlan);
+       result.phase='statuses';
+       const statuses=await alfWithStatusReconcileLock(()=>
+         alfGraphSyncStatuses(api,postLocalInventory,postLocalPlan));
+       result.statusStats={...statuses,linked:postLocalPlan.links.tasks.size};
+       result.phase='project-titles';
       const projectTitles=await alfGraphSyncProjectTitles(api,
         postLocalInventory,postLocalPlan);
+       result.phase='planning';
       const planning=await alfGraphSyncTaskPlanning(api,
         postLocalInventory,postLocalPlan);
+       result.phase='task-projects';
       const taskProjects=await alfGraphSyncTaskProjects(api,
         postLocalInventory,postLocalPlan);
+       result.phase='time';
       const time=await alfGraphSyncTrackedTime(api,postLocalInventory,
         postLocalPlan);
+       result.phase='pomodoro';
       const pomo=await api.getSecret(ALF_POMO_AUTO_KEY)==='enabled'?
         await alfGraphApplyPomodoro(api,postLocalInventory,postLocalPlan):
         {written:0,pending:0,errors:0};
@@ -3194,10 +3383,11 @@ function alfCreateAutoGraphSync(api,options={}){
       result.conflicts=postLocalPlan.skipped.conflicts+statuses.conflicts+
         time.conflicts+projectTitles.conflicts+planning.conflicts+
         taskProjects.conflicts+(remote.blocked||0);
-      result.errors=local.errors+remote.errors+statuses.errors+pomo.errors+
+       result.errors=local.errors+remote.errors+statuses.errors+pomo.errors+
         time.errors+projectTitles.errors+planning.errors+
         taskProjects.errors;
-    }catch(_){result.errors++;}
+       result.phase='complete';
+    }catch(_){result.errors++;result.failureStage=result.phase;}
     await alfStoreAutoStatus(api,'graph',result);
     return result;
   }
@@ -3565,6 +3755,7 @@ if (typeof PluginAPI !== 'undefined' && typeof PluginAPI.onReady==='function') {
   const alfAutomaticHabits=alfCreateAutoHabitSync(PluginAPI);
   const alfDailyBoardHabits=alfCreateBoardHabitsSync(PluginAPI);
   const alfAutomaticGraph=alfCreateAutoGraphSync(PluginAPI);
+  const alfFastStatuses=alfCreateFastStatusSync(PluginAPI);
   let alfGraphWakeTimer=null;
   function alfQueueGraphRecheck(){
     if(alfGraphWakeTimer!==null)clearTimeout(alfGraphWakeTimer);
@@ -3588,6 +3779,7 @@ if (typeof PluginAPI !== 'undefined' && typeof PluginAPI.onReady==='function') {
     alfAutomaticHabits.start();
     alfDailyBoardHabits.start();
     alfAutomaticGraph.start();
+    alfFastStatuses.start();
   });
   if(typeof PluginAPI.onUnload==='function')
     PluginAPI.onUnload(()=>{
@@ -3601,5 +3793,6 @@ if (typeof PluginAPI !== 'undefined' && typeof PluginAPI.onReady==='function') {
       alfAutomaticHabits.stop();
       alfDailyBoardHabits.stop();
       alfAutomaticGraph.stop();
+      alfFastStatuses.stop();
     });
 }

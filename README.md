@@ -1,5 +1,9 @@
 # Alf Notion Super Productivity
 
+### v0.40.12 — independent 10-second Notion status polling
+
+Notion task status updates no longer have to wait for the full project/task graph refresh, which can take several minutes. A separate, non-overlapping ten-second poll reads recently modified original board records, verifies existing Notion↔SP IDs and the persisted three-way baseline, and applies only completion/reopening changes after a fresh identity and state check. Other Notion statuses remain preserved in the original board; SP's native completion is binary. Bounded, non-sensitive local diagnostics report polling results. The comprehensive graph still handles task/project discovery and long offline periods. No extra Notion databases, settings, server or user clicks.
+
 ### v0.40.10 — status reconciliation for all linked tasks
 
 The graph status pass now examines all verified task links rather than repeatedly stopping at the first eight. The bulk-export safety guard remains in place for new Notion exports, but no longer disables existing-link synchronization. The original Notion `Planned` and `cancelled` status values are retained in the reconciliation baseline; native SP completion remains binary (`Done` only). No new Notion database or property is required.
