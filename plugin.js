@@ -2679,14 +2679,15 @@ async function alfGraphSyncTaskProjects(api,inventory,plan,options={}){
 async function alfGraphSyncStatuses(api,inventory,plan){
   const stats={anchored:0,updated:0,written:0,conflicts:0,skipped:0,errors:0};
   if(typeof api.updateTask!=='function')return {...stats,errors:1};
+  // Native SP completion is binary; preserve the other original Notion
+  // statuses in the anchor rather than skipping those pages indefinitely.
+  const knownStatuses=['Not started','In progress','Done','Planned','cancelled'];
   const all=[...inventory.spActive,...inventory.spArchive];
-  let remaining=8;
   for(const [notionId,spId] of plan.links.tasks) {
-    if(!remaining--)break;
     const page=inventory.tasks.find(t=>t.id===notionId);
     const matches=all.filter(t=>t.id===spId&&alfGraphTaskClaim(t,notionId));
     if(!page||matches.length!==1||
-       !['Not started','In progress','Done'].includes(page.status)){
+       !knownStatuses.includes(page.status)){
       stats.skipped++;continue;
     }
     const sp=matches[0];
@@ -2702,7 +2703,7 @@ async function alfGraphSyncStatuses(api,inventory,plan){
       if(anchor&&(anchor.version!==1||anchor.notionId!==notionId||
          anchor.spId!==spId||anchor.sourceId!==inventory.ids.board||
          typeof anchor.spDone!=='boolean'||
-         !['Not started','In progress','Done'].includes(anchor.notionStatus))){
+         !knownStatuses.includes(anchor.notionStatus))){
         stats.conflicts++;continue;
       }
       if(!anchor) {
@@ -3148,12 +3149,9 @@ function alfCreateAutoGraphSync(api,options={}){
       // The historical Notion backlog is imported in tiny, idempotent
       // batches. Keep the >40 safeguard for potentially dangerous mass
       // exports of unrelated SP entities INTO Notion only.
-      if([newPlan.exportsProjects,
-        newPlan.exportsTasks].some(items=>items.length>40)){
-        result.conflicts++;result.skipped++;
-        await alfStoreAutoStatus(api,'graph',result);
-        return result; // Never mutate an unreviewable backlog.
-      }
+      const exportBlocked=[newPlan.exportsProjects,
+        newPlan.exportsTasks].some(items=>items.length>40);
+      // The export safety guard must not stop reconciliation of existing links.
       const local=await alfGraphApplyLocal(api,inventory,newPlan,{maxWrites:6});
       result.backfillPending=Math.max(0,newPlan.projects.length+
         newPlan.tasks.length-local.projects-local.tasks-local.skipped);
@@ -3165,8 +3163,11 @@ function alfCreateAutoGraphSync(api,options={}){
       const newPostLocalPlan=alfGraphOnlyNewEntities(postLocalPlan,
         cutoff.sinceMs,{spProjectIdsBefore,includeHistoricalNotion:true});
       const upper=await api.getSecret(ALF_GRAPH_AUTO_PARENT_KEY)||'';
-      const remote=await alfGraphApplyRemote(api,postLocalInventory,
-        newPostLocalPlan,upper,{maxWrites:1,preferNewest:true});
+      const remote=exportBlocked||[newPostLocalPlan.exportsProjects,
+        newPostLocalPlan.exportsTasks].some(items=>items.length>40)?
+        {projects:0,tasks:0,skipped:1,pending:0,errors:0,blocked:1}:
+        await alfGraphApplyRemote(api,postLocalInventory,
+          newPostLocalPlan,upper,{maxWrites:1,preferNewest:true});
       const statuses=await alfGraphSyncStatuses(api,postLocalInventory,
         postLocalPlan);
       const projectTitles=await alfGraphSyncProjectTitles(api,
@@ -3183,7 +3184,7 @@ function alfCreateAutoGraphSync(api,options={}){
       result.processed=postLocalPlan.projects.length+postLocalPlan.tasks.length+
         postLocalPlan.exportsProjects.length+postLocalPlan.exportsTasks.length;
       result.written=local.projects+local.tasks+
-        remote.projects+remote.tasks+statuses.written+pomo.written+
+        remote.projects+remote.tasks+statuses.written+statuses.updated+pomo.written+
         time.written+projectTitles.updatedSp+projectTitles.writtenNotion+
         planning.updatedSp+planning.writtenNotion+
         taskProjects.updatedSp+taskProjects.writtenNotion;
@@ -3192,7 +3193,7 @@ function alfCreateAutoGraphSync(api,options={}){
         statuses.skipped+pomo.pending+time.skipped;
       result.conflicts=postLocalPlan.skipped.conflicts+statuses.conflicts+
         time.conflicts+projectTitles.conflicts+planning.conflicts+
-        taskProjects.conflicts;
+        taskProjects.conflicts+(remote.blocked||0);
       result.errors=local.errors+remote.errors+statuses.errors+pomo.errors+
         time.errors+projectTitles.errors+planning.errors+
         taskProjects.errors;

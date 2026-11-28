@@ -574,6 +574,40 @@ test('linked SP task completion updates exactly its original Notion Status, not 
   assert.equal(patches[0][3].properties['statusProp-id'].status.name,'Done');
   assert.equal(f.events.filter(e=>e[0]==='updateTask').length,0);
 });
+test('status changes on old links beyond the first eight reconcile in both directions',async()=>{
+  const x=sample();
+  const ids=Array.from({length:24},(_,i)=>(100+i).toString(16).padStart(32,'0'));
+  x.tasks=ids.map(id=>({...x.tasks[1],id,status:'Not started'}));
+  x.spActive=ids.map((id,i)=>({id:'task-'+i,notes:'alf-notion-page-id:'+id,
+    isDone:false,subTaskIds:[]}));
+  const f=fixture(x);
+  const plan={links:{tasks:new Map(ids.map((id,i)=>[id,'task-'+i]))}};
+  assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).anchored,24);
+  x.tasks[23].status='Done';
+  x.spActive[17].isDone=true;f.tasks[17].isDone=true;
+  f.api.request=async(uri,opts)=>{
+    assert.ok(uri.endsWith(ids[17]));
+    if(opts.method==='GET')return {id:ids[17],object:'page',
+      parent:{data_source_id:board},properties:{Status:{type:'status',status:{name:'Not started'}}}};
+    assert.equal(opts.method,'PATCH');
+    assert.equal(opts.body.properties['statusProp-id'].status.name,'Done');
+    return {id:ids[17],object:'page'};
+  };
+  const result=await run('alfGraphSyncStatuses',f.api,x,plan);
+  assert.equal(result.updated,1);assert.equal(result.written,1);
+  assert.equal(f.tasks[23].isDone,true);assert.equal(result.errors,0);
+  x.spActive[23].isDone=true;x.tasks[23].status='Not started';
+  assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).updated,1);
+  assert.equal(f.tasks[23].isDone,false);
+  x.spActive[23].isDone=false;x.tasks[23].status='Planned';
+  assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).errors,0);
+  assert.equal(JSON.parse(f.saved.get('alf-graph-status-v1-'+ids[23])).notionStatus,'Planned');
+  x.tasks[23].status='Done';
+  assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).updated,1);
+  x.spActive[23].isDone=true;x.tasks[23].status='cancelled';
+  assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).updated,1);
+  assert.equal(f.tasks[23].isDone,false);
+});
 test('simultaneous divergent Notion/SP completion changes are a conflict, never overwrite',async()=>{
   const x=sample();
   x.spActive=[{id:'task-linked',notes:'alf-notion-page-id:'+child,isDone:false,

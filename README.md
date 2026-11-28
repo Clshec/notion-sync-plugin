@@ -1,5 +1,9 @@
 # Alf Notion Super Productivity
 
+### v0.40.10 — status reconciliation for all linked tasks
+
+The graph status pass now examines all verified task links rather than repeatedly stopping at the first eight. The bulk-export safety guard remains in place for new Notion exports, but no longer disables existing-link synchronization. The original Notion `Planned` and `cancelled` status values are retained in the reconciliation baseline; native SP completion remains binary (`Done` only). No new Notion database or property is required.
+
 ### v0.40.9 — independent multi-select page roles: a task can ALSO be a habit (DRAFT)
 
 The user's original Notion \`نوع الصفحة\` is a **multi-select**. Membership is inclusive, not mutually exclusive. A single original \`اللوح\` page with \`["مهمة","عادة"]\` or \`["مهمة","عادة","تدوين"]\` must appear in **the task workflow AND the daily-habits workflow**, using **the same Notion page ID** and without duplicating Notion pages or tasks. The graph's core task importer and daily-habit mirror already supported this for \`الحمد\` in installed v0.40.8; however, an outdated exclusivity veto in the legacy automatic task-planning, time-export and manual task-preview/import paths blocked the task facet when the habit tag was also present. v0.40.9 fixes those paths; habit-only pages still never enter the task importer. Old baseline signatures remain compatible. An extra non-task classification (e.g. \`["عادة","تدوين"]\`) no longer blocks the habit completion action.
