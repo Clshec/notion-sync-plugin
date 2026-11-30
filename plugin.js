@@ -2373,7 +2373,13 @@ async function alfGraphApplyRemote(api,inventory,plan,upperParentId,options={}){
     if((typeof now.notes==='string'?now.notes:'')!==t.notes){
       skip('notesChanged');continue;
     }
-    if((now.timeSpent||0)!==t.timeSpent){skip('timeChanged');continue;}
+    // The running timer is a volatile measurement, not task identity.
+    // Use the latest valid measurement for creation instead of rejecting
+    // every task whose timer ticks between inventory and export.
+    const exportedMs=now.timeSpent??0;
+    if(!Number.isSafeInteger(exportedMs)||exportedMs<0){
+      skip('invalidTime');continue;
+    }
     if((now.timeEstimate||0)!==t.timeEstimate){skip('estimateChanged');continue;}
     if((now.dueDay||null)!==t.dueDay){skip('dueDayChanged');continue;}
     const properties={
@@ -2386,8 +2392,8 @@ async function alfGraphApplyRemote(api,inventory,plan,upperParentId,options={}){
     if(Number.isSafeInteger(t.timeEstimate)&&t.timeEstimate>0)
       properties[c.estimateProp]={number:t.timeEstimate/
         (c.unit==='hours'?3600000:60000)};
-    if(Number.isSafeInteger(t.timeSpent)&&t.timeSpent>0)
-      properties[c.actualProp]={number:t.timeSpent/
+    if(exportedMs>0)
+      properties[c.actualProp]={number:exportedMs/
         (c.unit==='hours'?3600000:60000)};
     if(typeof t.dueDay==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(t.dueDay))
       properties[c.executionProp]={date:{start:t.dueDay}};
@@ -2422,6 +2428,13 @@ async function alfGraphApplyRemote(api,inventory,plan,upperParentId,options={}){
         notionId:nid,spId,sourceId:ids.board,
         project:notionProject||null}),
       ALF_GRAPH_TASK_PROJECT_ANCHOR_PREFIX+nid);
+       // Exact initial time anchor: any timer ticks DURING the create POST
+       // remain a future delta, rather than being silently absorbed as
+       // historical time when the first linked reconciliation runs.
+       await api.persistDataSynced(JSON.stringify({version:1,notionId:nid,
+         spId,sourceId:ids.board,spMs:exportedMs,
+         notionNumber:exportedMs/(c.unit==='hours'?3600000:60000),
+         lastPushedAt:Date.now()}),ALF_GRAPH_TIME_ANCHOR_PREFIX+nid);
       notionTaskIds.set(spId,nid);counts.tasks++;
     }catch(_){counts.errors++;counts.pending++;}
   }
@@ -3059,9 +3072,17 @@ async function alfGraphSyncTrackedTime(api,inventory,plan,options={}){
   const all=[...inventory.spActive,...inventory.spArchive];
   const max=Number.isInteger(options.max)&&options.max>0?
     Math.min(options.max,20):8;
+  // Unchanged links do not consume the bounded remote request budget.
+  // Prefer recent active tasks over historical completed tasks.
+  const activeById=new Map(inventory.spActive.filter(Boolean).map(t=>[t.id,t]));
+  const ordered=[...plan.links.tasks].sort((a,b)=>{
+    const x=activeById.get(a[1]),y=activeById.get(b[1]);
+    return Number(!!y&&!y.isDone)-Number(!!x&&!x.isDone)||
+      (y?.created||0)-(x?.created||0);
+  });
   let checked=0;
-  for(const [notionId,spId] of plan.links.tasks){
-    if(checked++>=max)break;
+  for(const [notionId,spId] of ordered){
+    if(checked>=max)break;
     const item=inventory.tasks.find(t=>t.id===notionId);
     const spMatches=all.filter(t=>t&&t.id===spId&&
       alfGraphTaskClaim(t,notionId));
@@ -3094,7 +3115,9 @@ async function alfGraphSyncTrackedTime(api,inventory,plan,options={}){
           (options.minPushGapMs??20000)&&!sp.isDone){
         stats.unchanged++;continue; // don't PATCH on every timer tick
       }
-      const path='/pages/'+notionId;
+       if(!anchor&&sp.timeSpent===0){stats.unchanged++;continue;}
+       checked++;
+       const path='/pages/'+notionId;
       const page=await alfGraphRequest(api,inventory.token,path);
       if(!page||page.object!=='page'||page.in_trash||
          alfGraphId(page.id)!==notionId||
@@ -3125,20 +3148,22 @@ async function alfGraphSyncTrackedTime(api,inventory,plan,options={}){
       if(Math.abs(value-anchor.notionNumber)>0.000001){
         stats.conflicts++;continue; // manual Notion edits are authoritative
       }
-      const delta=sp.timeSpent-anchor.spMs;
+       const newest=[...(await api.getTasks()||[]),
+         ...(await api.getArchivedTasks()||[])].filter(t=>t&&t.id===spId&&
+         alfGraphTaskClaim(t,notionId));
+       const currentMs=newest[0]?.timeSpent;
+       if(newest.length!==1||!Number.isSafeInteger(currentMs)||
+          currentMs<sp.timeSpent||currentMs<anchor.spMs||
+          (await api.loadSyncedData(key))!==JSON.stringify(anchor)||
+          await api.getSecret(ALF_GRAPH_AUTO_KEY)!=='enabled'){
+         stats.conflicts++;continue;
+       }
+       const delta=currentMs-anchor.spMs;
       if(delta<=0){stats.unchanged++;continue;}
       const increment=delta/(inventory.c.unit==='hours'?3600000:60000);
       const next=Math.round((anchor.notionNumber+increment)*1000000)/1000000;
       if(!Number.isFinite(next)||next<=anchor.notionNumber){
         stats.unchanged++;continue;
-      }
-      const newest=[...(await api.getTasks()||[]),
-        ...(await api.getArchivedTasks()||[])].filter(t=>t&&t.id===spId&&
-        alfGraphTaskClaim(t,notionId));
-      if(newest.length!==1||newest[0].timeSpent!==sp.timeSpent ||
-         (await api.loadSyncedData(key))!==JSON.stringify(anchor) ||
-         await api.getSecret(ALF_GRAPH_AUTO_KEY)!=='enabled'){
-        stats.conflicts++;continue;
       }
       // The last GET/PATCH race cannot be made atomic by Notion; on an
       // ambiguous PATCH the unchanged baseline guarantees fail-closed.
@@ -3152,7 +3177,7 @@ async function alfGraphSyncTrackedTime(api,inventory,plan,options={}){
         throw new Error('Notion did not confirm tracked-time update');
       stats.written++;
       await api.persistDataSynced(JSON.stringify({...anchor,
-        spMs:sp.timeSpent,notionNumber:next,lastPushedAt:Date.now()}),key);
+         spMs:currentMs,notionNumber:next,lastPushedAt:Date.now()}),key);
     }catch(_){stats.errors++;}
   }
   return stats;

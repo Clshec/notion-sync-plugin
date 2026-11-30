@@ -1,5 +1,9 @@
 # Alf Notion Super Productivity
 
+### v0.40.14 — running timers no longer block task export
+
+New native tasks can be exported while their timer is running. Creation uses the most recent valid tracked duration, saves the exact initial time anchor, and retains time accrued during the create request for subsequent reconciliation. Linked tracked-time updates also accept monotonic timer increments during a Notion read, while protecting manual Notion corrections and timer resets. Unchanged historical links no longer exhaust the bounded remote request budget.
+
 ### v0.40.13 — copied Super Productivity tasks export as independent Notion tasks
 
 Super Productivity duplicates the original Notion page identity marker when a linked task is copied. The sync previously skipped the copy and could temporarily treat even the original as conflicting. A narrowly scoped repair now verifies the original independently saved link and the copy's newer native identity, strips only the inherited internal marker from the copy's notes (preserving user notes and the original task), and exports the new task as its own page in the existing Notion board. A persisted provenance record allows a verified copy to retain the original title without unsafe title-based linking. A local task-create/edit event missed during an in-flight graph scan or its brief cooldown is queued for the next eligible scan rather than lost to the Notion-only probe. No user interaction, additional database or server required.

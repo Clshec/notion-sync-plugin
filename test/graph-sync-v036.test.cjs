@@ -817,6 +817,37 @@ test('SP v20 absent optional task fields do not falsely block exact unchanged ta
   assert.equal(anchor.notionStatus,'Not started');
   assert.equal(anchor.spDone,false);
 });
+test('a new running task exports with its latest time and preserves increments during the POST',async()=>{
+  const x=sample();
+  x.projects=[];x.tasks=[];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  x.spActive=[{id:'running-new',title:'Running work session',
+    created:200,projectId:'INBOX_PROJECT',dueDay:'2026-11-30',
+    notes:'',timeSpent:60000,timeEstimate:0,isDone:false,subTaskIds:[]}];
+  const f=fixture(x);
+  const plan=await run('alfGraphPlan',f.api,x);
+  f.tasks[0].timeSpent=120000;
+  const originalRequest=f.api.request;
+  f.api.request=async(uri,opts)=>{
+    const result=await originalRequest(uri,opts);
+    if(opts.method==='POST')f.tasks[0].timeSpent=180000;
+    return result;
+  };
+  const sent=await run('alfGraphApplyRemote',f.api,x,plan,'');
+  assert.equal(sent.tasks,1);
+  assert.equal(sent.skipped,0);
+  const post=f.events.find(e=>e[0]==='notion'&&e[2]==='POST');
+  assert.equal(post[3].properties['الوقت الفعلي'].number,120000/3600000);
+  assert.equal(post[3].properties['يوم التنفيذ'].date.start,'2026-11-30');
+  const intent=JSON.parse(f.saved.get('alf-graph-task-export-v1-running-new'));
+  assert.equal(intent.status,'committed');
+  const anchor=JSON.parse(f.saved.get('alf-graph-time-v1-'+intent.notionId));
+  assert.equal(anchor.spMs,120000);
+  assert.equal(anchor.notionNumber,120000/3600000);
+  assert.equal(f.tasks[0].timeSpent-anchor.spMs,60000);
+  await run('alfGraphApplyRemote',f.api,x,plan,'');
+  assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='POST').length,1);
+});
 test('copying a Notion-linked SP task repairs inherited marker and exports an independent same-title Notion page',async()=>{
   const x=sample();
   x.projects=[];
@@ -1155,6 +1186,40 @@ test('historical Notion actual time is preserved and new SP time is added as a d
     {minPushGapMs:0});
   assert.equal(next.written,1);
   assert.equal(x.page.properties['الوقت الفعلي'].number,2.083333);
+});
+test('running time may advance while linked Notion page is read without blocking its update',async()=>{
+  const x=trackedTimeFixture({spMs:90000});
+  const req=x.f.api.request;
+  x.f.api.request=async(uri,opts)=>{
+    const r=await req(uri,opts);
+    if(opts.method==='GET')x.f.tasks[0].timeSpent=120000;
+    return r;
+  };
+  const result=await run('alfGraphSyncTrackedTime',x.f.api,x.x,x.plan,{minPushGapMs:0});
+  assert.equal(result.conflicts,0);
+  assert.equal(result.written,1);
+  assert.equal(x.page.properties['الوقت الفعلي'].number,0.033333);
+  assert.equal(JSON.parse(x.f.saved.get('alf-graph-time-v1-'+child)).spMs,120000);
+});
+test('unchanged historical links do not exhaust the remote time reconciliation budget',async()=>{
+  const x=trackedTimeFixture({spMs:90000});
+  const links=new Map();
+  for(let i=0;i<10;i++){
+    const id=(i+100).toString(16).padStart(32,'a');
+    const spId='stable-'+i;
+    const page=row(id,'Stable '+i,['مهمة'],small);
+    x.x.tasks.push(run('alfGraphItem',page,mapping()));
+    const t={id:spId,title:'Stable '+i,notes:run('alfGraphMarker',id),
+      projectId:'INBOX_PROJECT',timeSpent:1000,isDone:false,subTaskIds:[]};
+    x.x.spActive.push(t);x.f.tasks.push({...t});links.set(id,spId);
+    x.f.saved.set('alf-graph-time-v1-'+id,JSON.stringify({version:1,
+      notionId:id,spId,sourceId:board,spMs:1000,notionNumber:1000/3600000,lastPushedAt:0}));
+  }
+  links.set(child,'sp-linked-time');
+  const result=await run('alfGraphSyncTrackedTime',x.f.api,x.x,{links:{tasks:links}},{max:1,minPushGapMs:0});
+  assert.equal(result.unchanged,10);
+  assert.equal(result.written,1);
+  assert.equal(x.patches,1);
 });
 test('manual Notion correction beats timer increments; no overwriting',async()=>{
   const x=trackedTimeFixture({spMs:90000});
