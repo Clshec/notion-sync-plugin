@@ -2884,6 +2884,72 @@ async function alfGraphSyncStatuses(api,inventory,plan){
   }
   return stats;
 }
+// Event-specific status reconciliation. Reuse the verified three-way status
+// algorithm with an inventory containing ONE page and its exact linked task.
+// Do not infer new links, create entities, or delete records from this path.
+// Other fields and structural events remain the responsibility of the graph.
+async function alfReconcileLinkedStatusEvent(api,event){
+  return alfWithStatusReconcileLock(async()=>{
+    const result={enabled:false,handled:false,needsGraph:false,errors:0,conflicts:0};
+    if(typeof api.getSecret!=='function'||
+       await api.getSecret(ALF_GRAPH_AUTO_KEY)!=='enabled')return result;
+    result.enabled=true;
+    const [active,archive]=await Promise.all([api.getTasks(),api.getArchivedTasks()]);
+    if(!Array.isArray(active)||!Array.isArray(archive))
+      throw new Error('Native SP task inventory unavailable');
+    const all=[...active,...archive];
+    let notionId,spId;
+    if(event&&event.origin==='sp'){
+      spId=alfGraphSpId(event.taskId);
+      const matches=all.filter(t=>t&&t.id===spId);
+      if(matches.length!==1)return {...result,needsGraph:true};
+      const markers=String(matches[0].notes||'').split(/\s+/)
+        .filter(v=>v.startsWith('alf-notion-page-id:'))
+        .map(v=>alfGraphId(v.slice('alf-notion-page-id:'.length)));
+      if(markers.length!==1||!markers[0])return {...result,needsGraph:true};
+      notionId=markers[0];
+    }else if(event&&event.origin==='notion'){
+      notionId=alfGraphId(event.entityId);
+      if(!notionId)throw new Error('Invalid event page ID');
+    }else throw new Error('Invalid event origin');
+    const rawLink=await alfGraphExistingTaskLink(api,notionId);
+    if(!rawLink)return {...result,needsGraph:true};
+    const link=JSON.parse(rawLink);
+    if(link.version!==1||alfGraphId(link.notionId)!==notionId||
+       typeof link.spId!=='string'||(spId&&spId!==link.spId))
+      return {...result,conflicts:1};
+    spId=link.spId;
+    const claims=all.filter(t=>t&&alfGraphTaskClaim(t,notionId));
+    if(claims.length!==1||claims[0].id!==spId||claims[0].repeatCfgId||
+       (Array.isArray(claims[0].subTaskIds)&&claims[0].subTaskIds.length))
+      return {...result,needsGraph:true};
+    const raw=await api.loadSyncedData('alf-mapping-v2');
+    const {ids,c}=alfGraphSourceConfig(raw);
+    const anchorRaw=await api.loadSyncedData(ALF_GRAPH_STATUS_ANCHOR_PREFIX+notionId);
+    const anchor=anchorRaw?JSON.parse(anchorRaw):null;
+    if(!anchor||anchor.version!==1||anchor.notionId!==notionId||
+       anchor.spId!==spId||anchor.sourceId!==ids.board||
+       typeof anchor.spDone!=='boolean'||
+       !['Not started','In progress','Done','Planned','cancelled'].includes(anchor.notionStatus))
+      return {...result,needsGraph:true};
+    // Timer ticks emit task-update hooks too. No completion change = no
+    // status request from this path. Other field-specific hooks can proceed.
+    if(event.origin==='sp'&&(claims[0].isDone===true)===anchor.spDone)
+      return {...result,handled:true};
+    const token=await api.getSecret('alf-notion-token');
+    if(!token)throw new Error('Notion connection missing');
+    const rawPage=await alfGraphRequest(api,token,'/pages/'+notionId);
+    if(!rawPage||rawPage.object!=='page'||alfGraphId(rawPage.id)!==notionId||
+       rawPage.in_trash||alfGraphId(rawPage.parent&&rawPage.parent.data_source_id)!==ids.board)
+      return {...result,needsGraph:true};
+    const item=alfGraphItem(rawPage,c);
+    if(!item)return {...result,needsGraph:true};
+    const stats=await alfGraphSyncStatuses(api,{token,ids,c,tasks:[item],
+      spActive:active,spArchive:archive},{links:{tasks:new Map([[notionId,spId]])}});
+    return {...result,...stats,handled:!stats.errors&&!stats.conflicts,
+      needsGraph:!!stats.conflicts};
+  });
+}
 // Short, bounded Notion status polling must not race with the comprehensive
 // graph's three-way status reconciliation over the same persisted baselines.
 let alfStatusReconcileLane=Promise.resolve();
