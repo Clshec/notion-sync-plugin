@@ -2858,7 +2858,8 @@ async function alfGraphSyncStatuses(api,inventory,plan){
             [inventory.c.taskPropertyBindings.statusProp.id]:
               {status:{name:newStatus}}
           }});
-        if(!patched||alfGraphId(patched.id)!==notionId)
+        if(!patched||alfGraphId(patched.id)!==notionId||
+           alfGraphStatus(patched,inventory.c.statusProp)!==newStatus)
           throw new Error('Notion status update outcome unknown');
         page.status=newStatus;stats.written++;
       }else if(!spChanged&&notionChanged&&
@@ -2872,6 +2873,11 @@ async function alfGraphSyncStatuses(api,inventory,plan){
           stats.conflicts++;continue;
         }
         await api.updateTask(spId,{isDone:page.status==='Done'});
+        const verified=[...(await api.getTasks()),...(await api.getArchivedTasks())]
+          .filter(t=>t&&t.id===spId&&alfGraphTaskClaim(t,notionId));
+        if(verified.length!==1||verified[0].isDone!==(page.status==='Done')){
+          stats.errors++;continue;
+        }
         stats.updated++;
       }
       if(spChanged||notionChanged){
