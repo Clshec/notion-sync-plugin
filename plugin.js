@@ -2918,7 +2918,24 @@ async function alfFastStatusRunOnce(api,options={}){
   ]};
   // Never act on a partial query; a delayed comprehensive scan remains the
   // fallback after an exceptionally large burst of edits.
-  const pages=await alfGraphAll(api,token,ids.board,filter,500);
+  let pages;
+  if(options.pageIds!==undefined){
+    // A webhook is a hint, not authoritative state. Fetch only its exact page
+    // and reuse the existing identity, source, and three-way conflict checks.
+    if(!Array.isArray(options.pageIds)||options.pageIds.length>100)
+      throw new Error('Invalid webhook page batch');
+    const unique=[...new Set(options.pageIds.map(alfGraphId))];
+    if(unique.some(id=>!id))throw new Error('Invalid webhook page ID');
+    pages=[];
+    for(const id of unique){
+      const page=await alfGraphRequest(api,token,'/pages/'+id);
+      if(!page||page.object!=='page'||alfGraphId(page.id)!==id)
+        throw new Error('Unverified webhook page response');
+      pages.push(page);
+    }
+  }else{
+    pages=await alfGraphAll(api,token,ids.board,filter,500);
+  }
   const [active,archive]=await Promise.all([api.getTasks(),api.getArchivedTasks()]);
   if(!Array.isArray(active)||!Array.isArray(archive))
     throw new Error('Native SP status inventory unavailable');
