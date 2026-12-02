@@ -1,6 +1,7 @@
 """Single-workspace durable Notion webhook relay (stdlib, behind HTTPS proxy).
 No Notion API token or page content is stored here. Run with python -m relay.server.
 """
+from contextlib import closing
 import hashlib
 import hmac
 import json
@@ -31,7 +32,7 @@ class Inbox:
     def __init__(self, path):
         self.path = path
         self.changed = threading.Condition()
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("""CREATE TABLE IF NOT EXISTS events(
                 seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL,
@@ -42,7 +43,7 @@ class Inbox:
         db.execute("PRAGMA synchronous=FULL")
         return db
     def add(self, event_id, entity_id, kind):
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             cur = db.execute("INSERT OR IGNORE INTO events(event_id,entity_id,type,received) VALUES(?,?,?,?)",
                              (event_id, entity_id, kind, int(time.time())))
             inserted = cur.rowcount == 1
@@ -51,7 +52,7 @@ class Inbox:
                 self.changed.notify_all()
         return inserted
     def after(self, cursor, limit=100):
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             rows = db.execute("SELECT seq,event_id,entity_id,type FROM events WHERE seq>? ORDER BY seq LIMIT ?",
                               (cursor, limit)).fetchall()
         return [dict(zip(("seq","id","entity_id","type"), row)) for row in rows]
