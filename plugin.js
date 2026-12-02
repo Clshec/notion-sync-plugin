@@ -3559,6 +3559,8 @@ function alfCreateAutoGraphSync(api,options={}){
       previous=0;lastFull=0;probeSignature=undefined;
       drainingHistoricalBackfill=false;pendingLocalChange=false;return;
     }
+    // Recheck after asynchronous enablement lookup: manual sync may have acquired the lane.
+    if(inflight||manualRequested)return;
     if(!pendingLocalChange&&Date.now()-previous<intervalMs)return;
     // A long full scan must not be repeated continuously by every
     // taskUpdate emitted while SP's timer is ticking.
