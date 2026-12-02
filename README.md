@@ -1,5 +1,16 @@
 # Alf Notion Super Productivity
 
+## v0.41.0 — Native hybrid synchronization (experimental)
+
+- No relay service, new database, or external webhook receiver.
+- SP task/project/habit changes wake a debounced native event consumer; exact linked entities reconcile through existing identity and three-way baseline checks.
+- Notion pulls default to 30 minutes; choose 5/10/15/30/60/120 minutes or manual-only. A per-device watermark with a two-minute overlap fetches edited pages, with a full graph only for initial baseline or structural reconciliation.
+- The independent Sync Notion header button uses the official plugin API and does not modify SuperSync.
+- Device-local pending IDs survive interrupted requests and restart; time-only events are grouped into five-minute increments and flushed when the active task changes.
+- Existing unknown-write, exact link, and conflict protections remain. Simultaneous independent writers on Windows and Android are not yet production-validated; preserve the existing single Notion-writer policy.
+- Mocked regression tests passed on Windows. Live acceptance and data-usage measurement are separate from these tests.
+
+
 ### v0.40.14 — running timers no longer block task export
 
 New native tasks can be exported while their timer is running. Creation uses the most recent valid tracked duration, saves the exact initial time anchor, and retains time accrued during the create request for subsequent reconciliation. Linked tracked-time updates also accept monotonic timer increments during a Notion read, while protecting manual Notion corrections and timer resets. Unchanged historical links no longer exhaust the bounded remote request budget.

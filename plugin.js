@@ -10,10 +10,11 @@
 // host-side PluginAPI instead. The credential never enters synced metadata,
 // and saved token values are never returned to the iframe.
 const ALF_HOST_RPC_CHANNEL = 'alf-notion-host-rpc-v1';
+let alfNativeHybridRuntime=null;
 const ALF_OWN_IFRAME_MARKER =
   '<meta name="alf-plugin-owner" content="alf-notion-super-productivity">';
 const ALF_LOCAL_RPC_KEY_RE =
-  /^alf-(?:notion-token|auto-plan-local-enabled-v1|auto-time-local-enabled-v1|auto-habit-local-enabled-v1|auto-habit-local-scope-v1|auto-graph-local-enabled-v1|auto-graph-cutover-v1|auto-graph-parent-v1|auto-pomo-log-local-enabled-v1|auto-status-local-v1-(?:planning|time|habits|graph))$/;
+  /^alf-(?:notion-token|auto-plan-local-enabled-v1|auto-time-local-enabled-v1|auto-habit-local-enabled-v1|auto-habit-local-scope-v1|auto-graph-local-enabled-v1|auto-graph-cutover-v1|auto-graph-parent-v1|native-hybrid-interval-v1|auto-pomo-log-local-enabled-v1|auto-status-local-v1-(?:planning|time|habits|graph))$/;
 
 function alfHostRpcOwnsSource(source, doc) {
   if (!source || !doc || typeof doc.querySelectorAll !== 'function') return false;
@@ -410,7 +411,12 @@ function alfCreateHostRpcHandler(api, doc) {
           if (typeof args.value !== 'string' || !args.value ||
               args.value.length > 8192)
             throw new Error('Invalid local secret value');
+          if(args.key===ALF_HYBRID_INTERVAL&&
+             !['0','5','10','15','30','60','120'].includes(args.value))
+            throw new Error('Invalid local secret value');
           await api.setSecret(args.key, args.value);
+          if(args.key===ALF_HYBRID_INTERVAL&&alfNativeHybridRuntime)
+            await alfNativeHybridRuntime.reconfigure();
           value = true;
         } else {
           await api.deleteSecret(args.key);
@@ -681,14 +687,28 @@ if (typeof PluginAPI !== 'undefined') {
   // Read the payload type: CurrentTaskChangePayload {current, previous}.
   PluginAPI.registerHook(
     PluginAPI.Hooks.CURRENT_TASK_CHANGE,
-    (payload) => alfFocusObserver.onCurrentTaskChange(payload)
+    async (payload) => {
+      const value=alfFocusObserver.onCurrentTaskChange(payload);
+      if(alfNativeHybridRuntime)
+        await alfNativeHybridRuntime.currentTaskChange(payload).catch(()=>{});
+      return value;
+    }
   );
 
   // This hook receives all app actions: immediately filter on action.type.
   // No raw action contents or personal task names are logged/stored.
   PluginAPI.registerHook(
     PluginAPI.Hooks.ACTION,
-    (payload) => alfFocusObserver.onAction(payload)
+    async (payload) => {
+      const record=await alfFocusObserver.onAction(payload);
+      const type=payload?.action?.type||payload?.type||'';
+      if(alfNativeHybridRuntime){
+        if(/counter|habit/i.test(type))await alfNativeHybridRuntime.habitEvent().catch(()=>{});
+        if(record?.verifiedCompletedPomodoro&&record.taskId)
+          await alfNativeHybridRuntime.pomodoroEvent(record.taskId).catch(()=>{});
+      }
+      return record;
+    }
   );
 }
 
@@ -3471,7 +3491,9 @@ function alfCreateAutoGraphSync(api,options={}){
       // pages from the pre-write snapshot: a new SP task might have been
       // created as a consequence of this very cycle.
        result.phase='post-inventory';
-       const postLocalInventory=await inventoryFn(api);
+       const postLocalInventory=(local.projects||local.tasks||local.errors)?
+         await inventoryFn(api):{...inventory,spProjects:await api.getAllProjects(),
+           spActive:await api.getTasks(),spArchive:await api.getArchivedTasks()};
        result.phase='post-plan';
       const postLocalPlan=await alfGraphPlan(api,postLocalInventory);
       const newPostLocalPlan=alfGraphOnlyNewEntities(postLocalPlan,
@@ -3914,72 +3936,477 @@ async function alfCompleteBoardHabit(api,args){
   return {completed:true,pageId};
 }
 
+
+const ALF_HYBRID_INTERVAL='alf-native-hybrid-interval-v1';
+const ALF_HYBRID_WATERMARK='alf-native-hybrid-watermark-v1';
+const ALF_HYBRID_DIRTY='alf-native-hybrid-dirty-v1';
+const ALF_HYBRID_DEFAULT_MINUTES=30;
+function alfHybridMinutes(raw){
+  const n=Number(raw);
+  return ['5','10','15','30','60','120','0'].includes(String(raw))?n:30;
+}
+function alfHybridTaskSignature(t, exactTime=false){
+  if(!t||typeof t.id!=='string')return '';
+  return JSON.stringify([t.title||'',t.isDone===true,t.timeEstimate||0,
+    t.dueDay||null,t.dueWithTime||null,t.projectId||null,t.parentId||null,
+    t.notes||'',exactTime?(t.timeSpent||0):Math.floor((t.timeSpent||0)/300000),
+    t.repeatCfgId||null]);
+}
+function alfHybridProjectSignature(p){
+  return JSON.stringify([p.id,p.title,p.isArchived===true]);
+}
+async function alfHybridContext(api){
+  const [raw,token,spProjects,spActive,spArchive]=await Promise.all([
+    api.loadSyncedData('alf-mapping-v2'),api.getSecret('alf-notion-token'),
+    api.getAllProjects(),api.getTasks(),api.getArchivedTasks()]);
+  if(!token||![spProjects,spActive,spArchive].every(Array.isArray))
+    throw new Error('Native hybrid context unavailable');
+  const {ids,c}=alfGraphSourceConfig(raw);
+  const links=new Map(),reverse=new Set();
+  const keys=await api.listSyncedDataKeys(ALF_GRAPH_PROJECT_LINK_PREFIX);
+  if(!Array.isArray(keys)||keys.length>10000)throw new Error('Project link inventory unavailable');
+  for(const key of keys){
+    const nid=alfGraphId(key.slice(ALF_GRAPH_PROJECT_LINK_PREFIX.length));
+    const raw=await api.loadSyncedData(key);
+    if(!nid||!raw)continue;
+    const link=JSON.parse(raw);
+    if(link.version!==1||alfGraphId(link.notionId)!==nid||
+       typeof link.spId!=='string'||reverse.has(link.spId))
+      throw new Error('Ambiguous project identity');
+    if(spProjects.filter(p=>p.id===link.spId).length!==1)continue;
+    links.set(nid,link.spId);reverse.add(link.spId);
+  }
+  return {ids,c,token,spProjects,spActive,spArchive,projectLinks:links};
+}
+function alfHybridTaskMarker(t){
+  const prefix='alf-notion-page-id:';
+  const markers=String(t?.notes||'').split(/\s+/)
+    .filter(x=>x.startsWith(prefix)).map(x=>alfGraphId(x.slice(prefix.length)));
+  return markers.length===1?markers[0]:'';
+}
+// Reconcile only an independently linked task. Fresh Notion and SP values,
+// existing three-way anchors, original property pins and live write checks.
+// A structural change uses the existing authoritative graph, never a guessed link.
+async function alfHybridLinkedTask(api,ctx,nid,page,expectedSpId){
+  const raw=await alfGraphExistingTaskLink(api,nid);
+  if(!raw)return {structural:true,errors:0,conflicts:0};
+  const link=JSON.parse(raw);
+  const claims=[...ctx.spActive,...ctx.spArchive].filter(t=>alfGraphTaskClaim(t,nid));
+  if(link.version!==1||alfGraphId(link.notionId)!==nid||
+     claims.length!==1||claims[0].id!==link.spId||
+     (expectedSpId&&link.spId!==expectedSpId))
+    return {structural:true,errors:0,conflicts:1};
+  if(!page)page=await alfGraphRequest(api,ctx.token,'/pages/'+nid);
+  if(!page||page.object!=='page'||page.in_trash||alfGraphId(page.id)!==nid||
+     alfGraphId(page.parent?.data_source_id)!==ctx.ids.board)
+    return {structural:false,errors:0,conflicts:1};
+  const item=alfGraphItem(page,ctx.c);
+  if(!item)return {structural:false,errors:0,conflicts:1};
+  if(item.projects.some(id=>!ctx.projectLinks.has(id)))
+    return {structural:true,errors:0,conflicts:0};
+  const inv={...ctx,tasks:[item],projects:[],upperChoices:[]};
+  const plan={links:{tasks:new Map([[nid,link.spId]]),projects:ctx.projectLinks}};
+  const status=await alfWithStatusReconcileLock(()=>alfGraphSyncStatuses(api,inv,plan));
+  const fields=await alfGraphSyncTaskPlanning(api,inv,plan);
+  const project=await alfGraphSyncTaskProjects(api,inv,plan);
+  const time=await alfGraphSyncTrackedTime(api,inv,plan,{minPushGapMs:0});
+  const pomo=await api.getSecret(ALF_POMO_AUTO_KEY)==='enabled'?
+    await alfGraphApplyPomodoro(api,inv,plan):{errors:0,written:0};
+  return {structural:false,errors:status.errors+fields.errors+project.errors+time.errors+pomo.errors,
+    conflicts:status.conflicts+fields.conflicts+project.conflicts+time.conflicts,
+    written:status.written+status.updated+fields.writtenNotion+fields.updatedSp+
+      project.writtenNotion+project.updatedSp+time.written+pomo.written};
+}
+async function alfHybridLinkedProject(api,ctx,nid,page,expectedSpId){
+  const linkedId=ctx.projectLinks.get(nid);
+  if(!page){
+    if(!linkedId||linkedId!==expectedSpId)return {structural:true,errors:0,conflicts:0};
+    page=await alfGraphRequest(api,ctx.token,'/pages/'+nid);
+  }
+  const kinds=alfGraphKinds(page,'النوع  '),parents=alfGraphRelation(page,'العنصر الأب');
+  const valid=page?.object==='page'&&!page.in_trash&&alfGraphId(page.id)===nid&&
+    alfGraphId(page.parent?.data_source_id)===ctx.ids.lower&&
+    !!alfGraphTitle(page,'Name')&&parents.length<=1&&
+    !alfGraphRelation(page,'المجلد الأب الفرعي').length&&
+    !kinds.some(k=>['مجلد رئيسي','مجلد فرعي','كورس','دبلومة','فيديو','مصدر مقالات'].includes(k));
+  if(!valid)return {structural:false,errors:0,conflicts:linkedId?1:0};
+  if(!linkedId)return {structural:parents.length===1,errors:0,conflicts:0};
+  if(expectedSpId&&linkedId!==expectedSpId)return {structural:false,errors:0,conflicts:1};
+  if(parents.length){
+    const upper=await alfGraphRequest(api,ctx.token,'/pages/'+parents[0]);
+    if(!upper||upper.in_trash||alfGraphId(upper.id)!==parents[0]||
+       alfGraphId(upper.parent?.data_source_id)!==ctx.ids.upper||
+       upper.properties?.['النظام']?.select?.name!=='مشروع')
+      return {structural:false,errors:0,conflicts:1};
+  }
+  const inv={...ctx,projects:[{id:nid,name:alfGraphTitle(page,'Name'),parent:parents[0]||null}]};
+  const stats=await alfGraphSyncProjectTitles(api,inv,{links:{projects:new Map([[nid,linkedId]])}});
+  return {structural:false,errors:stats.errors,conflicts:stats.conflicts,
+    written:stats.writtenNotion+stats.updatedSp};
+}
+async function alfHybridChangedPages(api,ctx,since,until){
+  if(!Number.isSafeInteger(since)||since<=0||since>until)throw new Error('Invalid hybrid cursor');
+  const edited={timestamp:'last_edited_time',last_edited_time:{
+    on_or_after:new Date(Math.max(0,since-120000)).toISOString()}};
+  const changes=[];
+  for(const [kind,id] of Object.entries(ctx.ids)){
+    // Board filter includes habit occurrences; all matching changes are paginated.
+    const filter=kind==='board'?{and:[edited,{or:[
+      {property:ctx.c.taskPropertyBindings.typeProp.id,multi_select:{contains:'مهمة'}},
+      {property:ctx.c.taskPropertyBindings.typeProp.id,multi_select:{contains:'حزمة'}},
+      {property:ctx.c.taskPropertyBindings.typeProp.id,multi_select:{contains:'عادة'}}
+    ]}]}:edited;
+    for(const page of await alfGraphAll(api,ctx.token,id,filter)){
+      if(!alfGraphId(page.id)||!Number.isFinite(Date.parse(page.last_edited_time)))
+        throw new Error('Incomplete incremental change response');
+      // Overlap is intentional; three-way anchors make replays harmless.
+      changes.push({kind,page});
+    }
+  }
+  return changes;
+}
+function alfCreateNativeHybridSync(api,{graph,habits,legacyPlan,legacyTime,legacyHabits},opts={}){
+  const delay=opts.delay||((fn,ms)=>setTimeout(fn,ms)),
+    cancel=opts.cancel||(id=>clearTimeout(id));
+  const context=opts.context||alfHybridContext, changed=opts.changed||alfHybridChangedPages;
+  const linked=opts.linked||alfHybridLinkedTask, now=opts.now||(()=>Date.now());
+  let pollTimer=null,eventTimer=null,stopped=true,running=false,manual=false,pollPending=false;
+  let pendingTasks=new Map(),pendingProjects=new Set(),pendingHabits=false;
+  let activeBatch=null,saveLane=Promise.resolve();
+  const signatures=new Map(),exactSignatures=new Map(),projectSignatures=new Map();
+  let habitSignature=null;
+  const project=opts.project||alfHybridLinkedProject;
+  let activeTask=null;
+  const enabled=async()=>await api.getSecret(ALF_GRAPH_AUTO_KEY)==='enabled';
+  function saveQueue(){
+    const write=async()=>{
+      if(typeof api.setSecret!=='function')return;
+      const tasks=[...new Set([...(activeBatch?.tasks?.keys()||[]),...pendingTasks.keys()])];
+      const projects=[...new Set([...(activeBatch?.projects||[]),...pendingProjects])];
+      if(tasks.length>10000||projects.length>10000)throw new Error('Local sync queue exceeds safe limit');
+      await api.setSecret(ALF_HYBRID_DIRTY,JSON.stringify({version:1,tasks,projects,
+        habits:pendingHabits||!!activeBatch?.habit}));
+    };
+    const result=saveLane.then(write,write);saveLane=result.catch(()=>{});return result;
+  }
+  async function restoreQueue(){
+    const raw=await api.getSecret(ALF_HYBRID_DIRTY);
+    if(!raw)return;
+    const q=JSON.parse(raw);
+    if(q?.version!==1||!Array.isArray(q.tasks)||!Array.isArray(q.projects)||
+       q.tasks.length>10000||q.projects.length>10000||
+       [...q.tasks,...q.projects].some(id=>typeof id!=='string'||!id||id.length>120))
+      throw new Error('Invalid local sync queue; refusing to erase pending work');
+    for(const id of q.tasks)pendingTasks.set(id,'recovered');
+    for(const id of q.projects)pendingProjects.add(id);
+    pendingHabits=!!q.habits;
+  }
+  async function snapshot(){
+    const tasks=await api.getTasks();
+    for(const t of tasks)if(!signatures.has(t.id)){
+      signatures.set(t.id,alfHybridTaskSignature(t));
+      exactSignatures.set(t.id,alfHybridTaskSignature(t,true));
+    }
+    for(const p of await api.getAllProjects())
+      projectSignatures.set(p.id,alfHybridProjectSignature(p));
+    if(typeof api.getAllSimpleCounters==='function'){
+      const cs=await api.getAllSimpleCounters();
+      habitSignature=JSON.stringify(cs.map(c=>[c.id,c.countOnDay,c.isEnabled]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
+    }
+  }
+  async function recoverLocal(){
+    const ctx=await context(api);
+    const tasks=[...ctx.spActive,...ctx.spArchive];
+    const read=async key=>{
+      const raw=await api.loadSyncedData(key);
+      return raw?JSON.parse(raw):null;
+    };
+    for(const t of tasks){
+      const nid=alfHybridTaskMarker(t);
+      if(!nid)continue;
+      const raw=await alfGraphExistingTaskLink(api,nid);
+      const link=raw?JSON.parse(raw):null;
+      if(!link||link.version!==1||alfGraphId(link.notionId)!==nid||
+         link.spId!==t.id||tasks.filter(x=>alfGraphTaskClaim(x,nid)).length!==1)continue;
+      const matches=a=>a?.version===1&&a.notionId===nid&&a.spId===t.id&&a.sourceId===ctx.ids.board;
+      const [status,fields,time,project]=await Promise.all([
+        read(ALF_GRAPH_STATUS_ANCHOR_PREFIX+nid),read(ALF_GRAPH_TASK_FIELDS_ANCHOR_PREFIX+nid),
+        read(ALF_GRAPH_TIME_ANCHOR_PREFIX+nid),read(ALF_GRAPH_TASK_PROJECT_ANCHOR_PREFIX+nid)]);
+      const projectId=t.projectId&&t.projectId!=='INBOX_PROJECT'?
+        [...ctx.projectLinks].find(([,sp])=>sp===t.projectId)?.[0]:null;
+      if((matches(status)&&status.spDone!==(t.isDone===true))||
+         (matches(fields)&&fields.values&&(fields.values.title!==t.title||
+          fields.values.estimateMs!==(t.timeEstimate??0)||fields.values.due!==(t.dueDay||null)))||
+         (matches(time)&&Number.isSafeInteger(t.timeSpent)&&t.timeSpent>time.spMs)||
+         (matches(project)&&projectId!==undefined&&projectId!==project.project))
+        pendingTasks.set(t.id,'native-anchor-recovery');
+    }
+    for(const [nid,sid] of ctx.projectLinks){
+      const p=ctx.spProjects.find(p=>p.id===sid);
+      const anchor=await read(ALF_GRAPH_PROJECT_TITLE_ANCHOR_PREFIX+nid);
+      if(p&&anchor?.version===1&&anchor.notionId===nid&&anchor.spId===sid&&
+         anchor.sourceId===ctx.ids.lower&&anchor.title!==p.title)pendingProjects.add(sid);
+    }
+    if(typeof api.getAllSimpleCounters==='function'){
+      const snap=await read(ALF_NATIVE_HABITS_SNAPSHOT_KEY);
+      const counters=await api.getAllSimpleCounters();
+      const day=typeof api.getDayContext==='function'?(await api.getDayContext())?.todayStr:null;
+      if(snap?.day===day&&Array.isArray(snap.rows)&&snap.rows.some(row=>
+        row.counterId&&counters.some(c=>c.id===row.counterId&&
+        (c.countOnDay?.[day]||0)!==row.count)))pendingHabits=true;
+    }
+    if(pendingTasks.size||pendingProjects.size||pendingHabits)await saveQueue();
+  }
+  async function arm(){
+    if(stopped)return;
+    if(pollTimer!==null)cancel(pollTimer);
+    const mins=alfHybridMinutes(await api.getSecret(ALF_HYBRID_INTERVAL));
+    if(stopped)return;
+    // A local timer is allowed in manual-only mode to detect configuration edits;
+    // never contact Notion unless the configured interval is nonzero.
+    pollTimer=delay(()=>{pollTimer=null;void tick(mins).catch(()=>{});},(mins||30)*60000);
+  }
+  async function tick(mins){
+    try{if(mins){pollPending=true;await drain();}}finally{await arm();}
+  }
+  function wake(){
+    if(stopped)return;
+    if(eventTimer===null)eventTimer=delay(()=>{eventTimer=null;void drain().catch(()=>{});},3000);
+  }
+  // Task hook is only a wake-up signal; compare actual native fields before
+  // calling Notion. Time-only ticks are grouped into five-minute increments.
+  async function taskEvent(payload,force=false){
+    if(stopped||!(await enabled()))return;
+    if(!force&&payload?.changes&&typeof payload.changes==='object'&&
+       !Object.keys(payload.changes).some(k=>['title','notes','isDone','timeEstimate',
+         'dueDay','dueWithTime','projectId','parentId','timeSpent','timeSpentOnDay',
+         'subTaskIds','repeatCfgId'].includes(k)))return;
+    const id=payload?.taskId||payload?.task?.id||payload?.id;
+    if(typeof id!=='string'||!id)return;
+    const task=(await api.getTasks()).find(t=>t.id===id)||
+      (await api.getArchivedTasks()).find(t=>t.id===id);
+    if(!task)return; // Never propagate deletes automatically.
+    const exact=alfHybridTaskSignature(task,true),base=alfHybridTaskSignature(task);
+    if(signatures.get(id)===base&&(!force||exactSignatures.get(id)===exact))return;
+    signatures.set(id,base);exactSignatures.set(id,exact);
+    pendingTasks.set(id,exact);
+    try{await saveQueue();}finally{wake();}
+  }
+  async function pomodoroEvent(id){
+    if(stopped||!(await enabled())||await api.getSecret(ALF_POMO_AUTO_KEY)!=='enabled')return;
+    if(typeof id!=='string'||!id)return;
+    pendingTasks.set(id,'observed-pomodoro');
+    try{await saveQueue();}finally{wake();}
+  }
+  async function projectEvent(){
+    if(stopped||!(await enabled()))return;
+    let changed=false;
+    for(const p of await api.getAllProjects()){
+      const sig=alfHybridProjectSignature(p);
+      if(projectSignatures.get(p.id)===sig)continue;
+      projectSignatures.set(p.id,sig);pendingProjects.add(p.id);changed=true;
+    }
+    if(changed){try{await saveQueue();}finally{wake();}}
+  }
+  async function habitEvent(){
+    if(stopped||!(await enabled())||typeof api.getAllSimpleCounters!=='function')return;
+    const cs=await api.getAllSimpleCounters();
+    const current=JSON.stringify(cs.map(c=>[c.id,c.countOnDay,c.isEnabled]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
+    if(current===habitSignature)return;
+    habitSignature=current;pendingHabits=true;
+    try{await saveQueue();}finally{wake();}
+  }
+  async function currentTaskChange(payload){
+    const previous=payload?.previous?.id||payload?.previous||activeTask;
+    activeTask=payload?.current?.id||payload?.current||null;
+    if(typeof previous==='string'&&previous!==activeTask)
+      await taskEvent({taskId:previous},true);
+  }
+  async function fullGraph(){
+    const r=await graph.syncNow();
+    if(!r?.enabled||r?.busy)return {errors:1,conflicts:0,written:0};
+    // A bounded full graph may have real backlog. Preserve its watermark until
+    // verified progress drains; do not retry an ambiguous create endlessly.
+    const incomplete=!!(r.backfillPending>0&&r.written>0)||
+      !!(r.exportStats?.exported>0&&r.exportStats?.eligible>r.exportStats?.exported);
+    return {...r,errors:(r.errors||0)+(incomplete?1:0)};
+  }
+  async function runPull(force){
+    const began=now();
+    const ctx=await context(api);
+    const stored=await api.getSecret(ALF_HYBRID_WATERMARK);
+    let state=null;try{state=JSON.parse(stored||'null');}catch(_){}
+    const scope=JSON.stringify([ctx.ids,ctx.c.taskPropertyBindings]);
+    const valid=state?.scope===scope&&Number.isSafeInteger(state.at)&&state.at>0&&state.at<=began;
+    let structural=!valid,errors=0,conflicts=0,written=0,habitChange=!valid;
+    if(valid){
+      const rows=await changed(api,ctx,state.at,began);
+      for(const {kind,page} of rows){
+        if(kind==='upper'){
+          // Upper-level folders do not participate in SP projects.
+          if(page.properties?.['النظام']?.select?.name==='مشروع')structural=true;
+          continue;
+        }
+        if(kind==='lower'){
+          const r=await project(api,ctx,alfGraphId(page.id),page);
+          structural=structural||r.structural;errors+=r.errors||0;
+          conflicts+=r.conflicts||0;written+=r.written||0;continue;
+        }
+        const kinds=alfGraphField(page,ctx.c,'typeProp')?.multi_select||[];
+        if(kinds.some(x=>x.name==='عادة'))habitChange=true;
+        if(!kinds.some(x=>['مهمة','حزمة'].includes(x.name)))continue;
+        const r=await linked(api,ctx,alfGraphId(page.id),page);
+        structural=structural||r.structural;errors+=r.errors||0;
+        conflicts+=r.conflicts||0;written+=r.written||0;
+      }
+    }
+    // New entities and relation changes need the authoritative original graph.
+    // The usual unchanged or linked-task delta path never reads full inventories.
+    if(structural){
+      const r=await fullGraph();
+      errors+=r.errors||0;conflicts+=r.conflicts||0;written+=r.written||0;
+    }
+    // The daily habit panel also needs refreshing at a new logical day.
+    const day=typeof api.getDayContext==='function'?(await api.getDayContext())?.todayStr:null;
+    if(habitChange||force||state?.day!==day){
+      const r=await habits.runOnce();errors+=r?.errors||0;written+=r?.written||0;
+    }
+    for(const [engine,flow] of [[legacyPlan,'planning'],[legacyTime,'time'],[legacyHabits,'habits']]){
+      if(!engine)continue;
+      const r=await engine.runOnce();
+      if(r?.enabled){errors+=r.errors||0;await alfStoreAutoStatus(api,flow,r);}
+    }
+    if(!errors)await api.setSecret(ALF_HYBRID_WATERMARK,JSON.stringify({scope,at:began,day}));
+    return {enabled:true,errors,conflicts,written};
+  }
+  async function drain(force=false){
+    if(running){if(force)manual=true;return {busy:true};}
+    if(stopped||!(await enabled()))return {enabled:false};
+    if(running){if(force)manual=true;return {busy:true};}
+    running=true;
+    const tasks=pendingTasks,projects=pendingProjects,habit=pendingHabits;
+    const pull=force||manual||pollPending;
+    pendingTasks=new Map();pendingProjects=new Set();pendingHabits=false;pollPending=false;manual=false;
+    activeBatch={tasks,projects,habit};
+    let errors=0,conflicts=0,written=0,failed=false;
+    try{
+      if(tasks.size||projects.size){
+        const ctx=await context(api);let structural=false;
+        for(const id of projects){
+          const nid=[...ctx.projectLinks].find(([,spId])=>spId===id)?.[0];
+          if(!nid){structural=true;continue;}
+          const r=await project(api,ctx,nid,null,id);
+          structural=structural||r.structural;errors+=r.errors||0;
+          conflicts+=r.conflicts||0;written+=r.written||0;
+        }
+        for(const id of tasks.keys()){
+          const t=[...ctx.spActive,...ctx.spArchive].find(x=>x.id===id);
+          if(!t)continue;
+          const nid=alfHybridTaskMarker(t);
+          if(!nid){structural=true;continue;}
+          const r=await linked(api,ctx,nid,null,id);
+          structural=structural||r.structural;errors+=r.errors||0;
+          conflicts+=r.conflicts||0;written+=r.written||0;
+        }
+        if(structural){
+          const r=await fullGraph();
+          errors+=r.errors||0;conflicts+=r.conflicts||0;written+=r.written||0;
+        }
+      }
+      if(habit){const r=await habits.runOnce();errors+=r?.errors||0;written+=r?.written||0;}
+      if(pull){const r=await runPull(force);errors+=r.errors;conflicts+=r.conflicts;written+=r.written;}
+      if(errors)throw new Error('Hybrid reconciliation incomplete');
+      activeBatch=null;
+      if(tasks.size||projects.size||habit)await saveQueue();
+      await alfStoreAutoStatus(api,'graph',{enabled:true,phase:'starting',written,conflicts,errors:0});
+      return {enabled:true,errors:0,conflicts,written};
+    }catch(_){
+      // Never hot-loop on network failure. Keep local work for the next user
+      // action, explicit sync or scheduled pull; existing anchors survive restarts.
+      failed=true;
+      for(const [id,sig] of tasks)if(!pendingTasks.has(id))pendingTasks.set(id,sig);
+      for(const id of projects)pendingProjects.add(id);
+      pendingHabits=pendingHabits||habit;activeBatch=null;
+      try{
+        if(tasks.size||projects.size||habit)await saveQueue();
+        await alfStoreAutoStatus(api,'graph',{enabled:true,phase:'starting',
+          written,conflicts,errors:Math.max(1,errors)});
+      }catch(_){}
+      return {enabled:true,errors:Math.max(1,errors),conflicts,written};
+    }finally{
+      activeBatch=null;running=false;
+      // No network retry loop: only pending work after a SUCCESSFUL cycle
+      // is resumed immediately. Failed work waits for an event or scheduled pull.
+      if(!failed&&(manual||pollPending||pendingTasks.size||pendingProjects.size||pendingHabits))wake();
+    }
+  }
+  async function start(){
+    if(!stopped)return;stopped=false;
+    await arm();
+    if(!(await enabled()))return;
+    await restoreQueue();await snapshot();
+    if(await api.getSecret(ALF_HYBRID_WATERMARK)){
+      try{await recoverLocal();}catch(_){/* a manual or scheduled pull will report mapping errors */}
+    }
+    // Recover interrupted writes from the device-local queue. The initial
+    // watermark is read only on startup (or on an explicit sync).
+    const mins=alfHybridMinutes(await api.getSecret(ALF_HYBRID_INTERVAL));
+    if(mins)pollPending=true;
+    if(mins||pendingTasks.size||pendingProjects.size||pendingHabits)await drain();
+  }
+  function stop(){
+    stopped=true;if(pollTimer!==null)cancel(pollTimer);
+    if(eventTimer!==null)cancel(eventTimer);pollTimer=eventTimer=null;
+  }
+  return {start,stop,taskEvent,projectEvent,habitEvent,currentTaskChange,pomodoroEvent,
+    syncNow:async()=>{
+      if(stopped||!(await enabled()))return {enabled:false};
+      if(!running){
+        try{await recoverLocal();}catch(_){}
+      }
+      return await drain(true);
+    },reconfigure:arm};
+}
+
 if (typeof PluginAPI !== 'undefined' && typeof PluginAPI.onReady==='function') {
   const alfAutomaticPlan=alfCreateAutoPlanSync(PluginAPI);
   const alfAutomaticTime=alfCreateAutoTimeSync(PluginAPI);
   const alfAutomaticHabits=alfCreateAutoHabitSync(PluginAPI);
   const alfDailyBoardHabits=alfCreateBoardHabitsSync(PluginAPI);
   const alfAutomaticGraph=alfCreateAutoGraphSync(PluginAPI);
-  const alfFastStatuses=alfCreateFastStatusSync(PluginAPI);
-  let alfGraphWakeTimer=null;
+  const runtime=alfCreateNativeHybridSync(PluginAPI,{graph:alfAutomaticGraph,
+    habits:alfDailyBoardHabits,legacyPlan:alfAutomaticPlan,
+    legacyTime:alfAutomaticTime,legacyHabits:alfAutomaticHabits});
+  alfNativeHybridRuntime=runtime;
+  const safe=(fn)=>payload=>{Promise.resolve(fn(payload)).catch(()=>{});};
   if(typeof PluginAPI.registerHeaderButton==='function'){
-    PluginAPI.registerHeaderButton({
-      label:'Sync Notion',
-      icon:'sync',
+    PluginAPI.registerHeaderButton({label:'Sync Notion',icon:'sync',
       onClick:async()=>{
         try{
-          const r=await alfAutomaticGraph.syncNow();
+          const r=await runtime.syncNow();
           if(typeof PluginAPI.showSnack==='function'){
             const msg=r?.busy?'Notion sync already requested':
               !r?.enabled?'Enable Alf Notion first':
               r.errors?'Notion sync completed with errors':
-              r.conflicts?'Notion sync completed with conflicts':
-              'Notion task and project sync completed';
+              r.conflicts?'Notion sync completed with conflicts':'Notion sync completed';
             PluginAPI.showSnack({msg,type:r?.errors?'ERROR':'SUCCESS'});
           }
-        }catch(_){
-          if(typeof PluginAPI.showSnack==='function')
-            PluginAPI.showSnack({msg:'Notion sync failed',type:'ERROR'});
-        }
-      }
-    });
-  }
-  function alfQueueGraphRecheck(){
-    if(alfGraphWakeTimer!==null)clearTimeout(alfGraphWakeTimer);
-    // A local task create/update is already a committed SP operation by the
-    // time its hook fires. Debounce adjacent edits and batch them at source.
-    alfGraphWakeTimer=setTimeout(()=>{
-      alfGraphWakeTimer=null;
-      void alfAutomaticGraph.heartbeat(true);
-    },3000);
+        }catch(_){if(typeof PluginAPI.showSnack==='function')
+          PluginAPI.showSnack({msg:'Notion sync failed',type:'ERROR'});}
+      }});
   }
   if(typeof PluginAPI.registerHook==='function'&&PluginAPI.Hooks){
-    for(const name of ['TASK_CREATED','TASK_COMPLETE','TASK_UPDATE',
-      'PROJECT_LIST_UPDATE']){
+    for(const name of ['TASK_CREATED','TASK_COMPLETE','TASK_UPDATE']){
       const hook=PluginAPI.Hooks[name];
-      if(hook)PluginAPI.registerHook(hook,alfQueueGraphRecheck);
+      if(hook)PluginAPI.registerHook(hook,safe(p=>runtime.taskEvent(p,name!=='TASK_UPDATE')));
     }
+    if(PluginAPI.Hooks.PROJECT_LIST_UPDATE)
+      PluginAPI.registerHook(PluginAPI.Hooks.PROJECT_LIST_UPDATE,safe(()=>runtime.projectEvent()));
   }
-  PluginAPI.onReady(()=>{
-    alfAutomaticPlan.start();
-    alfAutomaticTime.start();
-    alfAutomaticHabits.start();
-    alfDailyBoardHabits.start();
-    alfAutomaticGraph.start();
-    alfFastStatuses.start();
-  });
+  PluginAPI.onReady(()=>runtime.start().catch(()=>{}));
   if(typeof PluginAPI.onUnload==='function')
     PluginAPI.onUnload(()=>{
-      if(alfGraphWakeTimer!==null){
-        clearTimeout(alfGraphWakeTimer);
-        alfGraphWakeTimer=null;
-      }
       if(typeof alfStopHostRpcBridge==='function')alfStopHostRpcBridge();
-      alfAutomaticPlan.stop();
-      alfAutomaticTime.stop();
-      alfAutomaticHabits.stop();
-      alfDailyBoardHabits.stop();
-      alfAutomaticGraph.stop();
-      alfFastStatuses.stop();
+      runtime.stop();
     });
 }

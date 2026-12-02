@@ -78,6 +78,15 @@ code {font:inherit;white-space:nowrap}
     <p class="muted"><small>إنشاء عداد عبر واجهة إضافات SP 20 لا يُحفظ بعد إعادة التشغيل بسبب خطأ في مسار setCounter. العادات الجديدة تُنشأ حاليًا من شاشة Habits الأصلية، وستتعرف الإضافة عليها بالاسم الفريد دون إنشاء نسخة ثانية. لن نعتمد إنشاءً مؤقتًا على أنه مزامنة ناجحة.</small></p>
     <p class="muted"><small>العادات المطلوب تنفيذها تأتي فقط من سجلات «عادة» في اللوح بتاريخ يوم Super Productivity. «قاعدة العادات» مرجع للتعريف فقط. هذه معاينة لا تُنشئ عدادات أو تغيّر بيانات.</small></p>
   </div>
+  <section class="quick-start">
+    <h3>فترة استقبال تغييرات Notion</h3>
+    <label>المزامنة الدورية
+      <select id="alfHybridInterval"><option value="5">5 دقائق</option><option value="10">10 دقائق</option>
+      <option value="15">15 دقيقة</option><option value="30" selected>30 دقيقة (افتراضي)</option>
+      <option value="60">ساعة</option><option value="120">ساعتان</option><option value="0">يدوي فقط</option></select>
+    </label>
+    <p class="muted">تغييرات SP تُرسل عند حدوثها. استخدم زر Sync Notion في الشريط للمزامنة الآن.</p>
+  </section>
   <section id="alfAutomaticHabits" class="quick-start" hidden>
     <h2>عادات اليوم — مزامنة تلقائية من اللوح</h2>
     <p id="alfAutomaticHabitsStatus" role="status" aria-live="polite" class="muted">تُقرأ عادات اليوم تلقائيًا بعد ربط Notion، بدون استيراد أو موافقات إضافية.</p>
@@ -106,7 +115,7 @@ code {font:inherit;white-space:nowrap}
     <label><input type="checkbox" id="authorizeGraphExport"> أوافق على إنشاء الصفحات الجديدة المعروضة داخل قواعد Notion الأصلية. لن تعاد محاولة طلبات الإنشاء ذات النتائج غير المؤكدة تجنبًا للتكرار.</label>
     <button id="graphExportBtn">إرسال الدفعة الجديدة من SP إلى Notion (مراجعة صريحة)</button>
     <h3>المزامنة الدورية الاختيارية للكيانات الجديدة</h3>
-    <p class="muted">يتفاعل المحرك مع إشعارات تغييرات SP ويكشف تغييرات Notion بفحص خفيف كل نحو 8 ثوانٍ، مع مسح شامل احتياطي كل دقيقتين. هذا وضع شبه لحظي أثناء تشغيل SP، وليس Webhook حقيقيًا من Notion. يربط وقت العمل الفعلي تلقائيًا بخانة «الوقت الفعلي»، ويستعيد المهام المفتوحة من آخر 48 ساعة بحذر؛ دون ترحيل الأرشيف القديم دفعة واحدة. الجهاز الحالي هو الكاتب الوحيد؛ لا تفعّل المحرك على أندرويد في الوقت نفسه.</p>
+    <p class="muted">يرسل المحرك تغييرات SP عند حدوثها، ويقرأ تغييرات Notion كل 30 دقيقة افتراضيًا أو عند الضغط على Sync Notion. الفحص الشامل عند الربط الأول أو التغييرات البنيوية. يربط وقت العمل الفعلي تلقائيًا بخانة «الوقت الفعلي»، ويستعيد المهام المفتوحة من آخر 48 ساعة بحذر؛ دون ترحيل الأرشيف القديم دفعة واحدة. الجهاز الحالي هو الكاتب الوحيد؛ لا تفعّل المحرك على أندرويد في الوقت نفسه.</p>
     <label><input type="checkbox" id="authorizeGraphAuto"> أفهم أن التفعيل يسمح بإنشاء مهام ومشروعات تلقائيًا في Notion وSP دون مراجعة كل دفعة، وأن أي طلب Notion غير مؤكد سيتوقف.</label>
     <div class="actions">
       <button id="graphAutoEnableBtn">تفعيل مزامنة الكيانات على هذا الجهاز</button>
@@ -3371,6 +3380,15 @@ code {font:inherit;white-space:nowrap}
         if (c && c.version===2) putForm(c);
       }
       if(!ui('pomodoroWorkMinutes').value)ui('pomodoroWorkMinutes').value='25';
+      var intervalEl=ui('alfHybridInterval');
+      if(intervalEl){
+        var savedInterval=await alfUiGetSecret('alf-native-hybrid-interval-v1');
+        intervalEl.value=['0','5','10','15','30','60','120'].includes(savedInterval)?savedInterval:'30';
+        intervalEl.addEventListener('change',async function(){
+          try{await alfUiSetSecret('alf-native-hybrid-interval-v1',intervalEl.value);}
+          catch(e){fail(e);}
+        });
+      }
       var local=await alfUiGetSecret(TOKEN_KEY);
       var autoEnabled=await alfUiGetSecret(AUTO_PLAN_ENABLED_KEY);
       var timeEnabled=await alfUiGetSecret(AUTO_TIME_ENABLED_KEY);

@@ -1412,3 +1412,60 @@ test('repeated manual clicks coalesce; automatic heartbeat cannot race the manua
   assert.equal((await first).enabled,false);
   assert.equal(f.events.length,0);
 });
+
+function hybridLinkedFixture(){
+  const x=sample();
+  x.tasks=[x.tasks[1]];
+  x.spProjects=[{id:'hybrid-project',title:'Verified small project'}];
+  x.spActive=[{id:'hybrid-task',title:'Child A',notes:'alf-notion-page-id:'+child,
+    projectId:'hybrid-project',dueDay:'2026-11-18',timeEstimate:5400000,
+    timeSpent:0,isDone:false,subTaskIds:[]}];
+  const f=fixture(x);
+  const page=row(child,'Child A',['مهمة']);
+  const ctx={...x,projectLinks:new Map([[small,'hybrid-project']])};
+  f.saved.set(run('alfGraphTaskLinkKey',child),JSON.stringify({version:1,notionId:child,spId:'hybrid-task'}));
+  f.saved.set('alf-graph-status-v1-'+child,JSON.stringify({version:1,notionId:child,spId:'hybrid-task',sourceId:board,spDone:false,notionStatus:'Not started'}));
+  f.saved.set('alf-graph-fields-v1-'+child,JSON.stringify({version:1,notionId:child,spId:'hybrid-task',sourceId:board,values:{title:'Child A',estimateMs:5400000,due:'2026-11-18'}}));
+  f.saved.set('alf-graph-task-project-v1-'+child,JSON.stringify({version:1,notionId:child,spId:'hybrid-task',sourceId:board,project:small}));
+  f.api.getSecret=async k=>k==='alf-auto-graph-local-enabled-v1'?'enabled':null;
+  f.api.request=async(uri,opts)=>{
+    assert.ok(uri.endsWith('/pages/'+child),'target exact page, never query graph');
+    f.events.push(['notion',uri,opts.method,opts.body]);
+    if(opts.method==='GET')return structuredClone(page);
+    if(opts.method==='PATCH'){
+      for(const [key,value] of Object.entries(opts.body.properties)){
+        const prop=Object.values(page.properties).find(p=>p.id===key);
+        Object.assign(prop,value);
+      }
+      return structuredClone(page);
+    }
+    throw Error('unexpected request');
+  };
+  return {f,page,ctx};
+}
+test('native hybrid exact local title and completion updates reach only linked Notion page',async()=>{
+  const {f,page,ctx}=hybridLinkedFixture();
+  f.tasks[0].title='New title';f.tasks[0].isDone=true;
+  ctx.spActive=f.tasks.map(t=>({...t}));
+  const r=await run('alfHybridLinkedTask',f.api,ctx,child,null,'hybrid-task');
+  assert.equal(r.errors,0);assert.equal(r.conflicts,0);assert.equal(r.structural,false);
+  assert.equal(page.properties.Status.status.name,'Done');
+  const title=Object.values(page.properties).find(p=>p.id==='titleProp-id');
+  assert.equal(title.title[0].text.content,'New title');
+  assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='PATCH').length,2);
+});
+test('native hybrid exact remote completion and title reach only the linked SP task',async()=>{
+  const {f,page,ctx}=hybridLinkedFixture();
+  page.properties.Status.status.name='Done';
+  Object.values(page.properties).find(p=>p.id==='titleProp-id').title=[{plain_text:'New remote title'}];
+  const r=await run('alfHybridLinkedTask',f.api,ctx,child,page);
+  assert.equal(r.errors,0);assert.equal(r.conflicts,0);assert.equal(r.structural,false);
+  assert.equal(f.tasks[0].isDone,true);assert.equal(f.tasks[0].title,'New remote title');
+  assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='PATCH').length,0);
+});
+test('native hybrid refuses ambiguous independent identity rather than exporting a duplicate',async()=>{
+  const {f,ctx}=hybridLinkedFixture();
+  ctx.spActive.push({...ctx.spActive[0],id:'copied-task'});
+  const r=await run('alfHybridLinkedTask',f.api,ctx,child,null,'hybrid-task');
+  assert.equal(r.structural,true);assert.equal(r.conflicts,1);assert.equal(f.events.length,0);
+});

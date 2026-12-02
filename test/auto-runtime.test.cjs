@@ -6,7 +6,7 @@ const vm=require('node:vm');
 const path=require('node:path');
 const code=fs.readFileSync(path.join(__dirname,'..','plugin.js'),'utf8');
 
-test('SP onReady registers six automatic engines and unload clears all their timers',async()=>{
+test('SP onReady registers one 30-minute hybrid timer; unload clears it',async()=>{
   let ready=null,unload=null,n=0;
   const timers=new Map(),hooks=new Map(),notionRequests=[],localWrites=[],syncWrites=[];
   const secrets=new Map(); // all opt-in flags absent by default
@@ -28,8 +28,8 @@ test('SP onReady registers six automatic engines and unload clears all their tim
   };
   const context={PluginAPI:api,console,
     localStorage:{getItem(){return null;}},
-    setInterval(fn,ms){const id=++n;timers.set(id,{fn,ms});return id;},
-    clearInterval(id){assert.ok(timers.has(id));timers.delete(id);}
+    setTimeout(fn,ms){const id=++n;timers.set(id,{fn,ms});return id;},
+    clearTimeout(id){assert.ok(timers.has(id));timers.delete(id);}
   };
   vm.createContext(context);
   vm.runInContext(code,context,{filename:'plugin.js'});
@@ -39,13 +39,13 @@ test('SP onReady registers six automatic engines and unload clears all their tim
   assert.equal(timers.size,0,'start only after SP signals readiness');
   await ready();
   await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(timers.size,6,'planning, work time, reviewed habit day, board habit mirror, graph and fast statuses each register a timer');
+  assert.equal(timers.size,1,'only the native hybrid scheduler starts');
   assert.deepEqual([...timers.values()].map(v=>v.ms).sort((a,b)=>a-b),
-    [5000,5000,10000,60000,60000,60000]);
+    [1800000]);
   assert.equal(notionRequests.length,0,'disabled engines must not access Notion');
   assert.equal(localWrites.length,0,'disabled engines must not update local diagnostics');
   assert.equal(syncWrites.length,0,'disabled engines must not alter SuperSync metadata');
-  for(const timer of timers.values())timer.fn(); // should still not poll Notion
+  const [id,timer]=[...timers.entries()][0];timers.delete(id);timer.fn(); // fire once, disabled
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(notionRequests.length,0);
   await unload();
