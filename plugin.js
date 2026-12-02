@@ -3528,12 +3528,30 @@ function alfCreateAutoGraphSync(api,options={}){
     await alfStoreAutoStatus(api,'graph',result);
     return result;
   }
+  let manualRequested=false;
+  async function syncNow(){
+    if(manualRequested)return {busy:true};
+    manualRequested=true;
+    try{
+      while(inflight)await alfNotionDelay(250);
+      inflight=true;
+      try{
+        const result=await runOnce();
+        if(result&&result.enabled){
+          lastFull=Date.now();
+          previous=lastFull;
+          if(result.errors)pendingLocalChange=true;
+        }
+        return result;
+      }finally{inflight=false;}
+    }finally{manualRequested=false;}
+  }
   async function heartbeat(force=false){
     // A native TASK_CREATED event can arrive while the full graph is busy or
     // during its cooldown. Retain it until a later five-second pulse instead
     // of discarding the event and waiting for the Notion-only probe timeout.
     if(force)pendingLocalChange=true;
-    if(inflight)return;
+    if(inflight||manualRequested)return;
     // Disabled checks must not reset the cooldown; the first newly enabled
     // cycle should start without a ten-minute delay.
     if(typeof api.getSecret!=='function' ||
@@ -3588,7 +3606,7 @@ function alfCreateAutoGraphSync(api,options={}){
     if(timer!==null&&typeof clearInterval==='function')clearInterval(timer);
     timer=null;
   }
-  return {runOnce,start,stop,heartbeat};
+  return {runOnce,start,stop,heartbeat,syncNow};
 }
 
 // A portable, zero-setup mirror for the ORIGINAL daily board records.
@@ -3902,6 +3920,28 @@ if (typeof PluginAPI !== 'undefined' && typeof PluginAPI.onReady==='function') {
   const alfAutomaticGraph=alfCreateAutoGraphSync(PluginAPI);
   const alfFastStatuses=alfCreateFastStatusSync(PluginAPI);
   let alfGraphWakeTimer=null;
+  if(typeof PluginAPI.registerHeaderButton==='function'){
+    PluginAPI.registerHeaderButton({
+      label:'Sync Notion',
+      icon:'sync',
+      onClick:async()=>{
+        try{
+          const r=await alfAutomaticGraph.syncNow();
+          if(typeof PluginAPI.showSnack==='function'){
+            const msg=r?.busy?'Notion sync already requested':
+              !r?.enabled?'Enable Alf Notion first':
+              r.errors?'Notion sync completed with errors':
+              r.conflicts?'Notion sync completed with conflicts':
+              'Notion task and project sync completed';
+            PluginAPI.showSnack({msg,type:r?.errors?'ERROR':'SUCCESS'});
+          }
+        }catch(_){
+          if(typeof PluginAPI.showSnack==='function')
+            PluginAPI.showSnack({msg:'Notion sync failed',type:'ERROR'});
+        }
+      }
+    });
+  }
   function alfQueueGraphRecheck(){
     if(alfGraphWakeTimer!==null)clearTimeout(alfGraphWakeTimer);
     // A local task create/update is already a committed SP operation by the
