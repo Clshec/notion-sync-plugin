@@ -1,7 +1,7 @@
 {
   "id": "alf-notion-super-productivity",
   "name": "Alf Notion Super Productivity",
-  "version": "0.41.0",
+  "version": "0.41.1",
   "manifestVersion": 1,
   "minSupVersion": "20.0.0",
   "description": "Native hybrid sync: event-triggered SP changes, configurable incremental Notion pulls and independent manual sync",

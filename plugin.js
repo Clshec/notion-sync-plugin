@@ -1961,14 +1961,29 @@ async function alfGraphPlan(api,inventory){
   const actions={projects:[],tasks:[],exportsProjects:[],
     exportsTasks:[],upperChoices:inventory.upperChoices||[],skipped,
     observedFocus:[],scannedTasks:tasks.length};
-  const mappedSp=new Set();
-  for(const p of projects) {
+  const mappedSp=new Set(),projectRecords=new Map(),claimsBySp=new Map();
+  for(const p of projects){
     const raw=await api.loadSyncedData(ALF_GRAPH_PROJECT_LINK_PREFIX+p.id);
     const link=raw?JSON.parse(raw):null;
+    projectRecords.set(p.id,link);
+    if(link&&typeof link.spId==='string'){
+      if(!claimsBySp.has(link.spId))claimsBySp.set(link.spId,new Set());
+      claimsBySp.get(link.spId).add(p.id);
+    }
+  }
+  const ambiguousSp=new Set([...claimsBySp].filter(([,ids])=>ids.size>1).map(([sid])=>sid));
+  const ambiguousNotion=new Set();
+  for(const sid of ambiguousSp){
+    mappedSp.add(sid);
+    for(const id of claimsBySp.get(sid))ambiguousNotion.add(id);
+  }
+  for(const p of projects) {
+    const link=projectRecords.get(p.id);
     if(link&&(link.version!==1||link.notionId!==p.id||
        typeof link.spId!=='string'))
       throw new Error('Corrupted SP project link; no synchronization');
     if(link) {
+      if(ambiguousNotion.has(p.id)){skipped.conflicts++;continue;}
       const sp=spProjects.filter(x=>x&&x.id===link.spId);
       if(sp.length!==1||mappedSp.has(link.spId)){
         skipped.conflicts++;continue;
@@ -1992,6 +2007,7 @@ async function alfGraphPlan(api,inventory){
   }
   const active=[...spActive,...spArchive],seenTasks=new Set();
   for(const t of tasks) {
+    if(t.projects.some(id=>ambiguousNotion.has(id))){skipped.conflicts++;continue;}
     const failure=(!t.title||t.title.length>250)?'title':
       t.projects.length>1?'multiProject':
       (t.projects.length===1&&!projects.some(p=>p.id===t.projects[0]))?'unknownProject':
@@ -2074,7 +2090,7 @@ async function alfGraphPlan(api,inventory){
   const allProjectIds=new Set(spProjects.map(p=>p.id));
   for(const sp of spActive){
     if(!sp||typeof sp.id!=='string'||!sp.id||seenSpIds.has(sp.id)||
-       linkedSpTasks.has(sp.id)||
+       linkedSpTasks.has(sp.id)||ambiguousSp.has(sp.projectId)||
        typeof sp.title!=='string'||!sp.title.trim()||
        sp.title.length>250||
        (!allProjectIds.has(sp.projectId)&&sp.projectId!=='INBOX_PROJECT')||
@@ -3940,10 +3956,10 @@ async function alfCompleteBoardHabit(api,args){
 const ALF_HYBRID_INTERVAL='alf-native-hybrid-interval-v1';
 const ALF_HYBRID_WATERMARK='alf-native-hybrid-watermark-v1';
 const ALF_HYBRID_DIRTY='alf-native-hybrid-dirty-v1';
-const ALF_HYBRID_DEFAULT_MINUTES=30;
+const ALF_HYBRID_DEFAULT_MINUTES=60;
 function alfHybridMinutes(raw){
   const n=Number(raw);
-  return ['5','10','15','30','60','120','0'].includes(String(raw))?n:30;
+  return ['5','10','15','30','60','120','0'].includes(String(raw))?n:ALF_HYBRID_DEFAULT_MINUTES;
 }
 function alfHybridTaskSignature(t, exactTime=false){
   if(!t||typeof t.id!=='string')return '';
@@ -3962,7 +3978,7 @@ async function alfHybridContext(api){
   if(!token||![spProjects,spActive,spArchive].every(Array.isArray))
     throw new Error('Native hybrid context unavailable');
   const {ids,c}=alfGraphSourceConfig(raw);
-  const links=new Map(),reverse=new Set();
+  const links=new Map(),claims=new Map(),ambiguousNotion=new Set(),ambiguousSp=new Set();
   const keys=await api.listSyncedDataKeys(ALF_GRAPH_PROJECT_LINK_PREFIX);
   if(!Array.isArray(keys)||keys.length>10000)throw new Error('Project link inventory unavailable');
   for(const key of keys){
@@ -3971,12 +3987,20 @@ async function alfHybridContext(api){
     if(!nid||!raw)continue;
     const link=JSON.parse(raw);
     if(link.version!==1||alfGraphId(link.notionId)!==nid||
-       typeof link.spId!=='string'||reverse.has(link.spId))
-      throw new Error('Ambiguous project identity');
-    if(spProjects.filter(p=>p.id===link.spId).length!==1)continue;
-    links.set(nid,link.spId);reverse.add(link.spId);
+       typeof link.spId!=='string'||!link.spId)
+      throw new Error('Invalid project identity');
+    if(!claims.has(link.spId))claims.set(link.spId,new Set());
+    claims.get(link.spId).add(nid);
   }
-  return {ids,c,token,spProjects,spActive,spArchive,projectLinks:links};
+  for(const [sid,nids] of claims){
+    if(nids.size!==1||spProjects.filter(p=>p.id===sid).length!==1){
+      ambiguousSp.add(sid);for(const nid of nids)ambiguousNotion.add(nid);
+      continue;
+    }
+    links.set([...nids][0],sid);
+  }
+  return {ids,c,token,spProjects,spActive,spArchive,projectLinks:links,
+    ambiguousNotion,ambiguousSp};
 }
 function alfHybridTaskMarker(t){
   const prefix='alf-notion-page-id:';
@@ -4002,6 +4026,9 @@ async function alfHybridLinkedTask(api,ctx,nid,page,expectedSpId){
     return {structural:false,errors:0,conflicts:1};
   const item=alfGraphItem(page,ctx.c);
   if(!item)return {structural:false,errors:0,conflicts:1};
+  if(item.projects.some(id=>ctx.ambiguousNotion?.has(id))||
+     ctx.ambiguousSp?.has(claims[0].projectId))
+    return {structural:false,errors:0,conflicts:1};
   if(item.projects.some(id=>!ctx.projectLinks.has(id)))
     return {structural:true,errors:0,conflicts:0};
   const inv={...ctx,tasks:[item],projects:[],upperChoices:[]};
@@ -4018,6 +4045,8 @@ async function alfHybridLinkedTask(api,ctx,nid,page,expectedSpId){
       project.writtenNotion+project.updatedSp+time.written+pomo.written};
 }
 async function alfHybridLinkedProject(api,ctx,nid,page,expectedSpId){
+  if(ctx.ambiguousNotion?.has(nid)||ctx.ambiguousSp?.has(expectedSpId))
+    return {structural:false,errors:0,conflicts:1};
   const linkedId=ctx.projectLinks.get(nid);
   if(!page){
     if(!linkedId||linkedId!==expectedSpId)return {structural:true,errors:0,conflicts:0};
@@ -4164,7 +4193,7 @@ function alfCreateNativeHybridSync(api,{graph,habits,legacyPlan,legacyTime,legac
     if(stopped)return;
     // A local timer is allowed in manual-only mode to detect configuration edits;
     // never contact Notion unless the configured interval is nonzero.
-    pollTimer=delay(()=>{pollTimer=null;void tick(mins).catch(()=>{});},(mins||30)*60000);
+    pollTimer=delay(()=>{pollTimer=null;void tick(mins).catch(()=>{});},(mins||ALF_HYBRID_DEFAULT_MINUTES)*60000);
   }
   async function tick(mins){
     try{if(mins){pollPending=true;await drain();}}finally{await arm();}
@@ -4239,9 +4268,19 @@ function alfCreateNativeHybridSync(api,{graph,habits,legacyPlan,legacyTime,legac
     const scope=JSON.stringify([ctx.ids,ctx.c.taskPropertyBindings]);
     const valid=state?.scope===scope&&Number.isSafeInteger(state.at)&&state.at>0&&state.at<=began;
     let structural=!valid,errors=0,conflicts=0,written=0,habitChange=!valid;
+    const prior=new Map(valid&&Array.isArray(state.seen)?state.seen:[]);
+    const seen=new Map();
+    let processed=0,mode=valid?'incremental':'initial';
     if(valid){
       const rows=await changed(api,ctx,state.at,began);
       for(const {kind,page} of rows){
+        const stamp=page.last_edited_time;
+        const key=kind+':'+alfGraphId(page.id);
+        if(typeof stamp==='string'){
+          seen.set(key,stamp);
+          if(prior.get(key)===stamp)continue;
+        }
+        processed++;
         if(kind==='upper'){
           // Upper-level folders do not participate in SP projects.
           if(page.properties?.['النظام']?.select?.name==='مشروع')structural=true;
@@ -4263,6 +4302,7 @@ function alfCreateNativeHybridSync(api,{graph,habits,legacyPlan,legacyTime,legac
     // New entities and relation changes need the authoritative original graph.
     // The usual unchanged or linked-task delta path never reads full inventories.
     if(structural){
+      mode=valid?'structural':'initial';
       const r=await fullGraph();
       errors+=r.errors||0;conflicts+=r.conflicts||0;written+=r.written||0;
     }
@@ -4271,13 +4311,14 @@ function alfCreateNativeHybridSync(api,{graph,habits,legacyPlan,legacyTime,legac
     if(habitChange||force||state?.day!==day){
       const r=await habits.runOnce();errors+=r?.errors||0;written+=r?.written||0;
     }
+    if(!errors)await api.setSecret(ALF_HYBRID_WATERMARK,JSON.stringify({scope,at:began,day,
+      seen:[...seen].slice(-200)}));
     for(const [engine,flow] of [[legacyPlan,'planning'],[legacyTime,'time'],[legacyHabits,'habits']]){
       if(!engine)continue;
       const r=await engine.runOnce();
       if(r?.enabled){errors+=r.errors||0;await alfStoreAutoStatus(api,flow,r);}
     }
-    if(!errors)await api.setSecret(ALF_HYBRID_WATERMARK,JSON.stringify({scope,at:began,day}));
-    return {enabled:true,errors,conflicts,written};
+    return {enabled:true,errors,conflicts,written,processed,mode};
   }
   async function drain(force=false){
     if(running){if(force)manual=true;return {busy:true};}
@@ -4288,11 +4329,12 @@ function alfCreateNativeHybridSync(api,{graph,habits,legacyPlan,legacyTime,legac
     const pull=force||manual||pollPending;
     pendingTasks=new Map();pendingProjects=new Set();pendingHabits=false;pollPending=false;manual=false;
     activeBatch={tasks,projects,habit};
-    let errors=0,conflicts=0,written=0,failed=false;
+    let errors=0,conflicts=0,written=0,failed=false,stage='local',mode='local',processed=0;
     try{
       if(tasks.size||projects.size){
         const ctx=await context(api);let structural=false;
         for(const id of projects){
+          if(ctx.ambiguousSp?.has(id)){conflicts++;continue;}
           const nid=[...ctx.projectLinks].find(([,spId])=>spId===id)?.[0];
           if(!nid){structural=true;continue;}
           const r=await project(api,ctx,nid,null,id);
@@ -4302,6 +4344,7 @@ function alfCreateNativeHybridSync(api,{graph,habits,legacyPlan,legacyTime,legac
         for(const id of tasks.keys()){
           const t=[...ctx.spActive,...ctx.spArchive].find(x=>x.id===id);
           if(!t)continue;
+          if(ctx.ambiguousSp?.has(t.projectId)){conflicts++;continue;}
           const nid=alfHybridTaskMarker(t);
           if(!nid){structural=true;continue;}
           const r=await linked(api,ctx,nid,null,id);
@@ -4314,13 +4357,13 @@ function alfCreateNativeHybridSync(api,{graph,habits,legacyPlan,legacyTime,legac
         }
       }
       if(habit){const r=await habits.runOnce();errors+=r?.errors||0;written+=r?.written||0;}
-      if(pull){const r=await runPull(force);errors+=r.errors;conflicts+=r.conflicts;written+=r.written;}
+      if(pull){stage='pull';const r=await runPull(force);errors+=r.errors;conflicts+=r.conflicts;written+=r.written;mode=r.mode;processed=r.processed;}
       if(errors)throw new Error('Hybrid reconciliation incomplete');
       activeBatch=null;
       if(tasks.size||projects.size||habit)await saveQueue();
-      await alfStoreAutoStatus(api,'graph',{enabled:true,phase:'starting',written,conflicts,errors:0});
-      return {enabled:true,errors:0,conflicts,written};
-    }catch(_){
+      await alfStoreAutoStatus(api,'graph',{enabled:true,phase:'starting',written,conflicts,errors:0,processed});
+      return {enabled:true,errors:0,conflicts,written,processed,mode};
+    }catch(error){
       // Never hot-loop on network failure. Keep local work for the next user
       // action, explicit sync or scheduled pull; existing anchors survive restarts.
       failed=true;
@@ -4332,7 +4375,13 @@ function alfCreateNativeHybridSync(api,{graph,habits,legacyPlan,legacyTime,legac
         await alfStoreAutoStatus(api,'graph',{enabled:true,phase:'starting',
           written,conflicts,errors:Math.max(1,errors)});
       }catch(_){}
-      return {enabled:true,errors:Math.max(1,errors),conflicts,written};
+      const http=Number(error?.status||error?.statusCode||error?.response?.status);
+      const reason=[400,401,403,404,429,500,502,503,504].includes(http)?'HTTP '+http:
+        error?.message==='Invalid project identity'?'invalid project link':
+        error?.message==='Native hybrid context unavailable'?'local context':
+        error?.message==='Hybrid reconciliation incomplete'?'reconciliation incomplete':
+        stage==='pull'?'remote read or local cursor':'local changes';
+      return {enabled:true,errors:Math.max(1,errors),conflicts,written,stage,reason};
     }finally{
       activeBatch=null;running=false;
       // No network retry loop: only pending work after a SUCCESSFUL cycle
@@ -4387,8 +4436,9 @@ if (typeof PluginAPI !== 'undefined' && typeof PluginAPI.onReady==='function') {
           if(typeof PluginAPI.showSnack==='function'){
             const msg=r?.busy?'Notion sync already requested':
               !r?.enabled?'Enable Alf Notion first':
-              r.errors?'Notion sync completed with errors':
-              r.conflicts?'Notion sync completed with conflicts':'Notion sync completed';
+              r.errors?'Notion sync failed: '+(r.reason||'reconciliation incomplete'):
+              r.conflicts?'Notion synced; '+r.conflicts+' conflicts skipped':
+              'Notion synced ('+(r.processed||0)+' changed pages)';
             PluginAPI.showSnack({msg,type:r?.errors?'ERROR':'SUCCESS'});
           }
         }catch(_){if(typeof PluginAPI.showSnack==='function')

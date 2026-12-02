@@ -1469,3 +1469,44 @@ test('native hybrid refuses ambiguous independent identity rather than exporting
   const r=await run('alfHybridLinkedTask',f.api,ctx,child,null,'hybrid-task');
   assert.equal(r.structural,true);assert.equal(r.conflicts,1);assert.equal(f.events.length,0);
 });
+
+test('hybrid context quarantines every duplicate project claimant but preserves unrelated links',async()=>{
+  const x=sample(),other=uid('a'),safe=uid('b');
+  x.spProjects=[{id:'ambiguous',title:'Shared'},{id:'safe',title:'Independent'}];
+  const f=fixture(x);
+  f.saved.set('alf-mapping-v2',JSON.stringify(mapping()));
+  f.api.getSecret=async k=>k==='alf-notion-token'?'ntn_FAKE_TEST_ONLY':null;
+  for(const [id,sid] of [[small,'ambiguous'],[other,'ambiguous'],[safe,'safe']])
+    f.saved.set('alf-graph-project-v1-'+id,JSON.stringify({version:1,notionId:id,spId:sid}));
+  f.api.listSyncedDataKeys=async prefix=>[...f.saved.keys()].filter(k=>k.startsWith(prefix));
+  const c=await run('alfHybridContext',f.api);
+  assert.equal(c.projectLinks.size,1);assert.equal(c.projectLinks.get(safe),'safe');
+  assert.equal(c.ambiguousNotion.has(small),true);assert.equal(c.ambiguousNotion.has(other),true);
+  assert.equal(c.ambiguousSp.has('ambiguous'),true);
+  const r=await run('alfHybridLinkedProject',f.api,c,small,null,'ambiguous');
+  assert.equal(r.conflicts,1);assert.equal(r.structural,false);assert.equal(f.events.length,0);
+});
+test('full structural graph reserves duplicate project mappings, neither exports nor adopts either claim',async()=>{
+  const x=sample(),other=uid('a');
+  x.projects.push({id:other,name:'Other project',parent:upper});
+  x.spProjects=[{id:'ambiguous',title:'Shared'}];
+  const f=fixture(x);
+  for(const id of [small,other])f.saved.set('alf-graph-project-v1-'+id,JSON.stringify({version:1,notionId:id,spId:'ambiguous'}));
+  const plan=await run('alfGraphPlan',f.api,x);
+  assert.equal(plan.links.projects.size,0);
+  assert.equal(plan.exportsProjects.length,0);
+  assert.equal(plan.tasks.length,0);
+  assert.ok(plan.skipped.conflicts>=2);
+});
+test('incremental requests have timestamp filter on all sources and no unfiltered inventory',async()=>{
+  const requests=[];
+  const api={request:async(url,opts)=>{requests.push({url,opts});return {results:[],has_more:false};}};
+  const c={ids:{board,lower:small,upper},c:mapping(),token:'ntn_FAKE_TEST_ONLY'};
+  const r=await run('alfHybridChangedPages',api,c,180000,360000);
+  assert.equal(r.length,0);assert.equal(requests.length,3);
+  for(const {opts} of requests){
+    const filter=opts.body.filter,edited=filter.and?filter.and[0]:filter;
+    assert.equal(edited.timestamp,'last_edited_time');
+    assert.equal(edited.last_edited_time.on_or_after,new Date(60000).toISOString());
+  }
+});

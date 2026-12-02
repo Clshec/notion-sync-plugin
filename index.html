@@ -82,8 +82,8 @@ code {font:inherit;white-space:nowrap}
     <h3>فترة استقبال تغييرات Notion</h3>
     <label>المزامنة الدورية
       <select id="alfHybridInterval"><option value="5">5 دقائق</option><option value="10">10 دقائق</option>
-      <option value="15">15 دقيقة</option><option value="30" selected>30 دقيقة (افتراضي)</option>
-      <option value="60">ساعة</option><option value="120">ساعتان</option><option value="0">يدوي فقط</option></select>
+      <option value="15">15 دقيقة</option><option value="30">30 دقيقة</option>
+      <option value="60" selected>ساعة (افتراضي)</option><option value="120">ساعتان</option><option value="0">يدوي فقط</option></select>
     </label>
     <p class="muted">تغييرات SP تُرسل عند حدوثها. استخدم زر Sync Notion في الشريط للمزامنة الآن.</p>
   </section>
@@ -115,7 +115,7 @@ code {font:inherit;white-space:nowrap}
     <label><input type="checkbox" id="authorizeGraphExport"> أوافق على إنشاء الصفحات الجديدة المعروضة داخل قواعد Notion الأصلية. لن تعاد محاولة طلبات الإنشاء ذات النتائج غير المؤكدة تجنبًا للتكرار.</label>
     <button id="graphExportBtn">إرسال الدفعة الجديدة من SP إلى Notion (مراجعة صريحة)</button>
     <h3>المزامنة الدورية الاختيارية للكيانات الجديدة</h3>
-    <p class="muted">يرسل المحرك تغييرات SP عند حدوثها، ويقرأ تغييرات Notion كل 30 دقيقة افتراضيًا أو عند الضغط على Sync Notion. الفحص الشامل عند الربط الأول أو التغييرات البنيوية. يربط وقت العمل الفعلي تلقائيًا بخانة «الوقت الفعلي»، ويستعيد المهام المفتوحة من آخر 48 ساعة بحذر؛ دون ترحيل الأرشيف القديم دفعة واحدة. الجهاز الحالي هو الكاتب الوحيد؛ لا تفعّل المحرك على أندرويد في الوقت نفسه.</p>
+    <p class="muted">يرسل المحرك تغييرات SP عند حدوثها، ويقرأ تغييرات Notion كل ساعة افتراضيًا أو عند الضغط على Sync Notion. الفحص الشامل عند الربط الأول أو التغييرات البنيوية. يربط وقت العمل الفعلي تلقائيًا بخانة «الوقت الفعلي»، ويستعيد المهام المفتوحة من آخر 48 ساعة بحذر؛ دون ترحيل الأرشيف القديم دفعة واحدة. الجهاز الحالي هو الكاتب الوحيد؛ لا تفعّل المحرك على أندرويد في الوقت نفسه.</p>
     <label><input type="checkbox" id="authorizeGraphAuto"> أفهم أن التفعيل يسمح بإنشاء مهام ومشروعات تلقائيًا في Notion وSP دون مراجعة كل دفعة، وأن أي طلب Notion غير مؤكد سيتوقف.</label>
     <div class="actions">
       <button id="graphAutoEnableBtn">تفعيل مزامنة الكيانات على هذا الجهاز</button>
@@ -3383,7 +3383,7 @@ code {font:inherit;white-space:nowrap}
       var intervalEl=ui('alfHybridInterval');
       if(intervalEl){
         var savedInterval=await alfUiGetSecret('alf-native-hybrid-interval-v1');
-        intervalEl.value=['0','5','10','15','30','60','120'].includes(savedInterval)?savedInterval:'30';
+        intervalEl.value=['0','5','10','15','30','60','120'].includes(savedInterval)?savedInterval:'60';
         intervalEl.addEventListener('change',async function(){
           try{await alfUiSetSecret('alf-native-hybrid-interval-v1',intervalEl.value);}
           catch(e){fail(e);}

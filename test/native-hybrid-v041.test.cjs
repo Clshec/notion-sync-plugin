@@ -7,7 +7,7 @@ vm.runInContext(src,box);
 const factory=vm.runInContext('alfCreateNativeHybridSync',box);
 const uid=x=>x.repeat(32), nid=uid('a'),pid=uid('b'), board=uid('1'),lower=uid('2'),upper=uid('3');
 const cfg={ids:{board,lower,upper},c:{taskPropertyBindings:{typeProp:{id:'kind'}}}};
-function fixture({minutes='30',stored,fail=false,rows=[]}={}){
+function fixture({minutes='60',stored,fail=false,rows=[]}={}){
   const disk=stored||new Map();
   disk.set('alf-auto-graph-local-enabled-v1','enabled');
   disk.set('alf-native-hybrid-interval-v1',minutes);
@@ -49,13 +49,13 @@ function fixture({minutes='30',stored,fail=false,rows=[]}={}){
   }
   return {runtime,api,disk,tasks,projects,counters,timers,calls,queued,fire,setFailure:v=>failed=v,setNow:v=>now=v};
 }
-test('30 minutes default, no graph scan on unchanged remote; no short recurring timer',async()=>{
+test('60 minutes default, no graph scan on unchanged remote; no short recurring timer',async()=>{
   const f=fixture();await f.runtime.start();
   assert.deepEqual(f.calls,[['pull',1000,200000]]);
-  assert.deepEqual([...f.timers.values()].map(x=>x.ms),[1800000]);
+  assert.deepEqual([...f.timers.values()].map(x=>x.ms),[3600000]);
   f.calls.length=0;await f.runtime.taskEvent({taskId:'task-1',changes:{title:'Original'}});
   assert.deepEqual(f.calls,[]);assert.equal(f.timers.size,1);
-  f.setNow(2000000);await f.fire(1800000);
+  f.setNow(2000000);await f.fire(3600000);
   assert.deepEqual(f.calls,[['pull',200000,2000000]]);
   f.runtime.stop();assert.equal(f.timers.size,0);
 });
@@ -90,7 +90,7 @@ test('offline edit remains in native local queue across restart and is retried',
 });
 test('manual-only mode does not pull on startup; explicit sync still works',async()=>{
   const f=fixture({minutes:'0'});await f.runtime.start();assert.deepEqual(f.calls,[]);
-  await f.fire(1800000);assert.deepEqual(f.calls,[]);
+  await f.fire(3600000);assert.deepEqual(f.calls,[]);
   const r=await f.runtime.syncNow();assert.equal(r.errors,0);
   assert.deepEqual(f.calls,[['pull',1000,200000],'habit']);f.runtime.stop();
 });
@@ -100,8 +100,17 @@ test('incremental pull reconciles changed linked Notion page, not all tasks',asy
   assert.deepEqual(f.calls,[['pull',1000,200000],['task',nid,null]]);
   f.runtime.stop();
 });
-test('interval parser accepts supported choices, invalid values fall back to 30',()=>{
+test('interval parser accepts supported choices, invalid values fall back to 60',()=>{
   const parse=vm.runInContext('alfHybridMinutes',box);
-  assert.equal(parse(null),30);assert.equal(parse('30'),30);assert.equal(parse('10'),10);
-  assert.equal(parse('0'),0);assert.equal(parse('1'),30);
+  assert.equal(parse(null),60);assert.equal(parse('30'),30);assert.equal(parse('10'),10);
+  assert.equal(parse('0'),0);assert.equal(parse('1'),60);
+});
+
+test('overlap replay does not reconcile a changed page twice',async()=>{
+  const page={id:nid,last_edited_time:'2026-12-02T06:00:00.000Z',properties:{type:{id:'kind',multi_select:[{name:'مهمة'}]}}};
+  const f=fixture({rows:[{kind:'board',page}]});
+  await f.runtime.start();assert.equal(f.calls.filter(x=>Array.isArray(x)&&x[0]==='task').length,1);
+  f.calls.length=0;f.setNow(250000);
+  await f.runtime.syncNow();assert.equal(f.calls.filter(x=>Array.isArray(x)&&x[0]==='task').length,0);
+  f.runtime.stop();
 });

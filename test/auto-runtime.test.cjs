@@ -6,7 +6,7 @@ const vm=require('node:vm');
 const path=require('node:path');
 const code=fs.readFileSync(path.join(__dirname,'..','plugin.js'),'utf8');
 
-test('SP onReady registers one 30-minute hybrid timer; unload clears it',async()=>{
+test('SP onReady registers one 60-minute hybrid timer; unload clears it',async()=>{
   let ready=null,unload=null,n=0;
   const timers=new Map(),hooks=new Map(),notionRequests=[],localWrites=[],syncWrites=[];
   const secrets=new Map(); // all opt-in flags absent by default
@@ -41,7 +41,7 @@ test('SP onReady registers one 30-minute hybrid timer; unload clears it',async()
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(timers.size,1,'only the native hybrid scheduler starts');
   assert.deepEqual([...timers.values()].map(v=>v.ms).sort((a,b)=>a-b),
-    [1800000]);
+    [3600000]);
   assert.equal(notionRequests.length,0,'disabled engines must not access Notion');
   assert.equal(localWrites.length,0,'disabled engines must not update local diagnostics');
   assert.equal(syncWrites.length,0,'disabled engines must not alter SuperSync metadata');
