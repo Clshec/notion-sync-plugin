@@ -1386,3 +1386,29 @@ test('manual, unverified or unlinked focus completions can never create Notion p
   assert.equal(unlinked.written,0);
   assert.equal(o.f.events.filter(e=>e[0]==='notion').length,0);
 });
+
+
+test('manual sync uses the existing opt-in and performs no writes while disabled',async()=>{
+  const f=fixture();
+  f.api.getSecret=async()=>null;
+  const engine=run('alfCreateAutoGraphSync',f.api,{intervalMs:1800000});
+  const result=await engine.syncNow();
+  assert.equal(result.enabled,false);
+  assert.equal(f.events.length,0);
+});
+test('repeated manual clicks coalesce; automatic heartbeat cannot race the manual run',async()=>{
+  const f=fixture();
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  let checks=0;
+  f.api.getSecret=async()=>{checks++;await gate;return null;};
+  const engine=run('alfCreateAutoGraphSync',f.api,{intervalMs:1800000});
+  const first=engine.syncNow();
+  const second=await engine.syncNow();
+  assert.equal(second.busy,true);
+  await engine.heartbeat(true);
+  assert.equal(checks,1);
+  release();
+  assert.equal((await first).enabled,false);
+  assert.equal(f.events.length,0);
+});
