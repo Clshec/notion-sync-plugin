@@ -64,6 +64,11 @@ function fixture(inventory=sample()){
     async loadSyncedData(k){return saved.get(k)||null;},
     async persistDataSynced(v,k){events.push(['save',k]);saved.set(k,v);},
     async getAllProjects(){return projects.map(p=>({...p}));},
+    async updateProject(id,changes){
+      const p=projects.find(x=>x.id===id);
+      if(!p)throw new Error('missing SP project');
+      Object.assign(p,changes);events.push(['updateProject',id,changes.title]);
+    },
     async getTasks(){return tasks.map(t=>({...t}));},
     async getArchivedTasks(){return [];},
     async addProject(p){
@@ -91,12 +96,60 @@ function fixture(inventory=sample()){
   };
   return {api,saved,events,projects,tasks,inventory};
 }
-test('original board maps bundle to parent, task relation to subtask, excludes mixed habit',()=>{
-  assert.equal(run('alfGraphItem',row(uid('8'),'Habit task',['مهمة','عادة']),mapping()),null);
+test('original board imports the task facet of dual-role habit rows but not habit-only rows',()=>{
+  const dual=run('alfGraphItem',row(uid('8'),'الحمد',['عادة','مهمة']),mapping());
+  assert.ok(dual);
+  assert.equal(dual.title,'الحمد');
+  assert.equal(dual.due,'2026-11-18');
+  assert.equal(run('alfGraphItem',
+    row(uid('a'),'الحمد',['تدوين','عادة','مهمة']),mapping()).title,'الحمد');
+  assert.equal(run('alfGraphItem',
+    row(uid('9'),'Habit only',['عادة']),mapping()),null);
+  assert.equal(run('alfGraphItem',
+    row(uid('b'),'Knowledge only',['تدوين']),mapping()),null);
   const childItem=run('alfGraphItem',row(child,'Child A',['مهمة'],small,bundle),mapping());
   assert.equal(childItem.parents[0],bundle);
   assert.equal(childItem.projects[0],small);
   assert.equal(childItem.estimateMs,5400000);
+});
+test('dual-role recurring الحمد appears Today even if yesterday same-title task exists',async()=>{
+  const x=sample();
+  const daily=row(uid('8'),'الحمد',['عادة','مهمة'],null);
+  daily.properties['يوم التنفيذ'].date.start='2026-11-21';
+  daily.properties.Status.status.name='In progress';
+  daily.created_time=new Date().toISOString();
+  x.projects=[];
+  x.tasks=[run('alfGraphItem',daily,mapping())];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  x.spArchive=[{id:'past-day-task',title:'الحمد',projectId:'INBOX_PROJECT',
+    dueDay:'2026-11-20',isDone:true,notes:'',subTaskIds:[]}];
+  const f=fixture(x);
+  const plan=await run('alfGraphPlan',f.api,x);
+  assert.equal(plan.tasks.length,1);
+  assert.equal(plan.tasks[0].id,uid('8'));
+  assert.equal(plan.tasks[0].due,'2026-11-21');
+  const result=await run('alfGraphApplyLocal',f.api,x,plan);
+  assert.equal(result.tasks,1);
+  assert.equal(f.tasks.length,1);
+  assert.equal(f.tasks[0].title,'الحمد');
+  assert.equal(f.tasks[0].dueDay,'2026-11-21');
+  assert.ok(f.tasks[0].notes.includes('alf-notion-page-id:'));
+  const repeat=await run('alfGraphPlan',f.api,{...x,spActive:f.tasks});
+  assert.equal(repeat.tasks.length,0,'must not recreate linked same-day page');
+});
+test('same-day unlinked task with identical title remains an import conflict',async()=>{
+  const x=sample();
+  const daily=row(uid('8'),'الحمد',['عادة','مهمة'],null);
+  daily.properties['يوم التنفيذ'].date.start='2026-11-21';
+  x.projects=[];
+  x.tasks=[run('alfGraphItem',daily,mapping())];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  x.spActive=[{id:'user-today-task',title:'الحمد',
+    projectId:'INBOX_PROJECT',dueDay:'2026-11-21',notes:'',isDone:false}];
+  const f=fixture(x);
+  const plan=await run('alfGraphPlan',f.api,x);
+  assert.equal(plan.tasks.length,0);
+  assert.ok(plan.skipped.conflicts>0);
 });
 test('verified lower project and bundle graph creates native persistent SP entities in order',async()=>{
   const f=fixture();
@@ -124,7 +177,7 @@ test('verified lower project and bundle graph creates native persistent SP entit
   assert.equal(review.projects.length,0);
   assert.equal(review.tasks.length,0);
 });
-test('SP-created tasks and projects are planned for reverse Notion creation, never guessed a parent',async()=>{
+test('SP-created small projects and tasks require no extra parent selection and never invent an upper parent',async()=>{
   const x=sample();
   x.spProjects=[{id:'sp-native-project',title:'New small project'}];
   x.spActive=[{id:'native-task',title:'New focus task',projectId:'sp-native-project',
@@ -135,24 +188,83 @@ test('SP-created tasks and projects are planned for reverse Notion creation, nev
   assert.equal(plan.exportsProjects.length,1);
   assert.equal(plan.exportsTasks.length,1);
   const noParent=await run('alfGraphApplyRemote',f.api,x,plan,'');
-  assert.equal(noParent.projects,0);
-  assert.equal(noParent.tasks,0);
-  assert.equal(f.events.some(e=>e[0]==='notion'),false);
-  const applied=await run('alfGraphApplyRemote',f.api,x,plan,upper);
-  assert.equal(applied.projects,1);
-  assert.equal(applied.tasks,1);
+  assert.equal(noParent.projects,1);
+  assert.equal(noParent.tasks,1);
   const posts=f.events.filter(e=>e[0]==='notion'&&e[2]==='POST');
   assert.equal(posts.length,2);
   assert.equal(posts[0][3].parent.data_source_id,small);
+  assert.equal(posts[0][3].properties['العنصر الأب'],undefined,
+    'the SP project is unassigned; no major project parent was fabricated');
   assert.equal(posts[1][3].parent.data_source_id,board);
   assert.equal(posts[1][3].properties['نوع الصفحة'].multi_select[0].name,'مهمة');
   assert.equal(posts[1][3].properties['الوقت الفعلي'].number,0.25);
   assert.match(f.tasks[0].notes,/Personal note\nalf-notion-page-id:/);
   // Replaying with the same reviewed plan refuses a second POST.
-  const replay=await run('alfGraphApplyRemote',f.api,x,plan,upper);
+  const replay=await run('alfGraphApplyRemote',f.api,x,plan,'');
   assert.equal(replay.projects,0);
   assert.equal(replay.tasks,0);
   assert.equal(f.events.filter(e=>e[0]==='notion').length,2);
+});
+test('when a verified upper project is provided it is preserved for an SP-origin small project',async()=>{
+  const x=sample();
+  x.spProjects=[{id:'sp-native-project',title:'New small project'}];
+  const f=fixture(x),p=await run('alfGraphPlan',f.api,x);
+  const result=await run('alfGraphApplyRemote',f.api,x,p,upper);
+  assert.equal(result.projects,1);
+  const post=f.events.find(e=>e[0]==='notion'&&e[2]==='POST');
+  assert.equal(post[3].properties['العنصر الأب'].relation[0].id,upper);
+});
+test('unassigned SP-created lower project is recognized by persisted identity, unrelated orphan pages remain excluded',async()=>{
+  const linked=folder,unrelated=uid('a'),x=sample();
+  x.spProjects=[{id:'sp-existing',title:'SP-created small project'}];
+  x.tasks=[];
+  const f=fixture(x);
+  f.saved.set('alf-mapping-v2',JSON.stringify(mapping()));
+  f.saved.set('alf-graph-project-v1-'+linked,JSON.stringify({
+    version:1,notionId:linked,spId:'sp-existing'}));
+  f.api.getSecret=async key=>key==='alf-notion-token'?
+    'ntn_FAKE_TEST_ONLY':null;
+  const smallRow=(id,title)=>({id,object:'page',
+    created_time:'2026-11-19T00:00:00Z',properties:{
+      Name:{type:'title',title:[{plain_text:title}]},
+      'النوع  ':{type:'multi_select',multi_select:[]},
+      'العنصر الأب':{type:'relation',relation:[]},
+      'المجلد الأب الفرعي':{type:'relation',relation:[]}
+    }});
+  f.api.request=async(uri,opts)=>{
+    const source=uri.split('/data_sources/')[1]||'';
+    const isQuery=source.endsWith('/query');
+    const id=source.replace(/\/query$/,'');
+    if(!isQuery){
+      if(id===upper)return {properties:{
+        Name:{type:'title'},'النظام':{type:'select'}}};
+      if(id===small)return {properties:{
+        Name:{type:'title'},'العنصر الأب':{type:'relation'},
+        'النوع  ':{type:'multi_select'}}};
+      if(id===board)return {properties:Object.fromEntries(
+        Object.entries(keys).map(([key,[name,type]])=>[
+          name,{id:key+'-id',type}]))};
+    }
+    if(isQuery){
+      if(id===upper)return {results:[{id:upper,properties:{
+        Name:{type:'title',title:[{plain_text:'Main project'}]},
+        'النظام':{type:'select',select:{name:'مشروع'}}}
+      }],has_more:false};
+      if(id===small)return {results:[
+        smallRow(linked,'SP-created small project'),
+        smallRow(unrelated,'Unrelated orphan knowledge')],
+        has_more:false};
+      if(id===board)return {results:[],has_more:false};
+    }
+    throw new Error('Unexpected Notion test URL '+uri);
+  };
+  const inv=await run('alfGraphInventory',f.api);
+  assert.equal(inv.projects.length,1);
+  assert.equal(inv.projects[0].id,linked);
+  assert.equal(inv.projects[0].parent,null);
+  const plan=await run('alfGraphPlan',f.api,inv);
+  assert.equal(plan.links.projects.get(linked),'sp-existing');
+  assert.equal(plan.exportsProjects.length,0);
 });
 test('a failed Notion create leaves durable attempted intent and is never retried',async()=>{
   const x=sample();x.spProjects=[{id:'native-project',title:'Native project'}];
@@ -174,6 +286,265 @@ test('unknown project name collision blocks auto duplicate without guessing iden
   const applied=await run('alfGraphApplyLocal',f.api,x,p);
   assert.equal(applied.projects,1);
   assert.equal(f.events.some(e=>e[0]==='addProject'),false);
+});
+test('linked small-project rename in Notion updates native SP Project without duplicate',async()=>{
+  const x=sample();
+  x.spProjects=[{id:'sp-project-1',title:'Verified small project'}];
+  const f=fixture(x);
+  f.saved.set('alf-graph-project-v1-'+small,JSON.stringify({
+    version:1,notionId:small,spId:'sp-project-1'}));
+  const plan=await run('alfGraphPlan',f.api,x);
+  const initial=await run('alfGraphSyncProjectTitles',f.api,x,plan);
+  assert.equal(initial.anchored,1);
+  x.projects[0].name='Renamed in Notion';
+  f.api.request=async(uri,opts)=>{
+    f.events.push(['notion',uri,opts.method,opts.body]);
+    if(opts.method==='GET'&&uri.endsWith('/pages/'+small))
+      return {id:small,object:'page',parent:{data_source_id:small},
+        properties:{
+          Name:{type:'title',title:[{plain_text:'Renamed in Notion'}]},
+          'العنصر الأب':{type:'relation',relation:[{id:upper}]},
+          'المجلد الأب الفرعي':{type:'relation',relation:[]},
+          'النوع  ':{type:'multi_select',multi_select:[]}
+        }};
+    throw new Error('Unexpected project rename query');
+  };
+  const updated=await run('alfGraphSyncProjectTitles',f.api,x,plan);
+  assert.equal(updated.updatedSp,1);
+  assert.equal(updated.writtenNotion,0);
+  assert.equal(f.projects.length,1);
+  assert.equal(f.projects[0].title,'Renamed in Notion');
+  assert.equal(f.events.filter(e=>e[0]==='addProject').length,0);
+});
+test('native SP small-project rename writes only original Notion title after exact preflight',async()=>{
+  const x=sample();
+  x.spProjects=[{id:'sp-project-1',title:'Verified small project'}];
+  const f=fixture(x);
+  f.saved.set('alf-graph-project-v1-'+small,JSON.stringify({
+    version:1,notionId:small,spId:'sp-project-1'}));
+  const plan=await run('alfGraphPlan',f.api,x);
+  await run('alfGraphSyncProjectTitles',f.api,x,plan);
+  x.spProjects[0].title='Renamed from Super Productivity';
+  f.projects[0].title='Renamed from Super Productivity';
+  f.api.request=async(uri,opts)=>{
+    f.events.push(['notion',uri,opts.method,opts.body]);
+    if(opts.method==='GET'&&uri.endsWith('/pages/'+small))
+      return {id:small,object:'page',parent:{data_source_id:small},
+        properties:{Name:{type:'title',
+          title:[{plain_text:'Verified small project'}]}}};
+    if(opts.method==='PATCH'&&uri.endsWith('/pages/'+small))
+      return {id:small,object:'page'};
+    throw new Error('Unexpected Notion project request');
+  };
+  const updated=await run('alfGraphSyncProjectTitles',f.api,x,plan);
+  assert.equal(updated.writtenNotion,1);
+  const patch=f.events.find(e=>e[0]==='notion'&&e[2]==='PATCH');
+  assert.deepEqual(Object.keys(patch[3].properties),['Name']);
+  assert.equal(patch[3].properties.Name.title[0].text.content,
+    'Renamed from Super Productivity');
+});
+test('concurrent divergent small-project renames refuse to overwrite either side',async()=>{
+  const x=sample();
+  x.spProjects=[{id:'sp-project-1',title:'Verified small project'}];
+  const f=fixture(x);
+  f.saved.set('alf-graph-project-v1-'+small,JSON.stringify({
+    version:1,notionId:small,spId:'sp-project-1'}));
+  const plan=await run('alfGraphPlan',f.api,x);
+  await run('alfGraphSyncProjectTitles',f.api,x,plan);
+  x.projects[0].name='Notion new name';
+  x.spProjects[0].title='Different SP new name';
+  const result=await run('alfGraphSyncProjectTitles',f.api,x,plan);
+  assert.equal(result.conflicts,1);
+  assert.equal(result.writtenNotion,0);
+  assert.equal(result.updatedSp,0);
+  assert.equal(f.events.some(e=>e[0]==='notion'),false);
+});
+test('Notion small project renamed again after initial inventory cannot overwrite the newer title in SP',async()=>{
+  const x=sample();
+  x.spProjects=[{id:'sp-project-1',title:'Verified small project'}];
+  const f=fixture(x);
+  f.saved.set('alf-graph-project-v1-'+small,JSON.stringify({
+    version:1,notionId:small,spId:'sp-project-1'}));
+  const plan=await run('alfGraphPlan',f.api,x);
+  await run('alfGraphSyncProjectTitles',f.api,x,plan);
+  x.projects[0].name='Intermediate Notion title';
+  f.api.request=async(uri,opts)=>{
+    f.events.push(['notion',uri,opts.method,opts.body]);
+    if(opts.method==='GET'&&uri.endsWith('/pages/'+small))
+      return {id:small,object:'page',parent:{data_source_id:small},
+        properties:{Name:{type:'title',title:[{
+          plain_text:'Even newer Notion title'}]}}};
+    throw new Error('Unexpected project stale-read request');
+  };
+  const result=await run('alfGraphSyncProjectTitles',f.api,x,plan);
+  assert.equal(result.conflicts,1);
+  assert.equal(result.updatedSp,0);
+  assert.equal(f.projects[0].title,'Verified small project');
+});
+function linkedPlanningFixture(){
+  const x=sample();
+  x.tasks=[run('alfGraphItem',row(child,'Child A',['مهمة'],small),
+    mapping())];
+  const dashed=child.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,
+    '$1-$2-$3-$4-$5');
+  x.spActive=[{id:'sp-planned',title:'Child A',notes:
+    'alf-notion-page-id:'+dashed,projectId:'INBOX_PROJECT',
+    timeEstimate:5400000,dueDay:'2026-11-18',isDone:false,
+    subTaskIds:[]}];
+  const f=fixture(x);
+  const plan={links:{tasks:new Map([[child,'sp-planned']])}};
+  return {x,f,plan};
+}
+test('linked task title edit in Notion automatically updates native SP task',async()=>{
+  const o=linkedPlanningFixture();
+  const initial=await run('alfGraphSyncTaskPlanning',
+    o.f.api,o.x,o.plan);
+  assert.equal(initial.anchored,1);
+  o.x.tasks[0].title='Updated in Notion';
+  o.f.api.request=async(uri,opts)=>{
+    o.f.events.push(['notion',uri,opts.method,opts.body]);
+    if(opts.method==='GET'&&uri.endsWith('/pages/'+child))
+      return row(child,'Updated in Notion',['مهمة'],small);
+    throw new Error('Unexpected Notion task planning query');
+  };
+  const res=await run('alfGraphSyncTaskPlanning',o.f.api,o.x,o.plan);
+  assert.equal(res.updatedSp,1);
+  assert.equal(o.f.tasks[0].title,'Updated in Notion');
+  assert.equal(o.f.events.some(e=>e[0]==='notion'&&e[2]==='PATCH'),false);
+});
+test('linked SP title, estimate and due-day edits PATCH exact original pinned Notion fields',async()=>{
+  const o=linkedPlanningFixture();
+  await run('alfGraphSyncTaskPlanning',o.f.api,o.x,o.plan);
+  o.x.spActive[0].title='Edited in SP';
+  o.x.spActive[0].timeEstimate=7200000;
+  o.x.spActive[0].dueDay='2026-11-20';
+  Object.assign(o.f.tasks[0],{
+    title:'Edited in SP',timeEstimate:7200000,dueDay:'2026-11-20'});
+  o.f.api.request=async(uri,opts)=>{
+    o.f.events.push(['notion',uri,opts.method,opts.body]);
+    if(opts.method==='GET'&&uri.endsWith('/pages/'+child))
+      return row(child,'Child A',['مهمة'],small);
+    if(opts.method==='PATCH'&&uri.endsWith('/pages/'+child))
+      return {id:child,object:'page'};
+    throw new Error('Unexpected planning endpoint');
+  };
+  const res=await run('alfGraphSyncTaskPlanning',o.f.api,o.x,o.plan);
+  assert.equal(res.writtenNotion,1);
+  const patch=o.f.events.find(e=>e[0]==='notion'&&e[2]==='PATCH');
+  assert.deepEqual(Object.keys(patch[3].properties).sort(),
+    ['titleProp-id','estimateProp-id','executionProp-id'].sort());
+  assert.equal(patch[3].properties['titleProp-id'].title[0].text.content,
+    'Edited in SP');
+  assert.equal(patch[3].properties['estimateProp-id'].number,2);
+  assert.equal(patch[3].properties['executionProp-id'].date.start,
+    '2026-11-20');
+});
+test('divergent simultaneous Notion and SP task title edits never overwrite each other',async()=>{
+  const o=linkedPlanningFixture();
+  await run('alfGraphSyncTaskPlanning',o.f.api,o.x,o.plan);
+  o.x.tasks[0].title='Notion edit';
+  o.x.spActive[0].title='SP edit';
+  const res=await run('alfGraphSyncTaskPlanning',o.f.api,o.x,o.plan);
+  assert.equal(res.conflicts,1);
+  assert.equal(res.updatedSp,0);
+  assert.equal(res.writtenNotion,0);
+  assert.equal(o.f.events.some(e=>e[0]==='notion'),false);
+});
+test('Notion task changes after inventory but before native SP write are not overwritten',async()=>{
+  const o=linkedPlanningFixture();
+  await run('alfGraphSyncTaskPlanning',o.f.api,o.x,o.plan);
+  o.x.tasks[0].title='Intermediate Notion title';
+  o.f.api.request=async(uri,opts)=>{
+    o.f.events.push(['notion',uri,opts.method,opts.body]);
+    if(opts.method==='GET'&&uri.endsWith('/pages/'+child))
+      return row(child,'Newer user title',['مهمة'],small);
+    throw new Error('Unexpected Notion stale planning request');
+  };
+  const result=await run('alfGraphSyncTaskPlanning',o.f.api,o.x,o.plan);
+  assert.equal(result.conflicts,1);
+  assert.equal(result.updatedSp,0);
+  assert.equal(o.f.tasks[0].title,'Child A');
+});
+test('timed native due date cannot be silently rewritten by a date-only Notion field',async()=>{
+  const o=linkedPlanningFixture();
+  o.x.spActive[0].dueWithTime=1763550000000;
+  const res=await run('alfGraphSyncTaskPlanning',o.f.api,o.x,o.plan);
+  assert.equal(res.skipped,1);
+  assert.equal(res.writtenNotion,0);
+});
+function linkedTaskProjectFixture(){
+  const x=sample(),projectSpId='sp-linked-project';
+  x.tasks=[run('alfGraphItem',row(child,'Child A',['مهمة'],small),
+    mapping())];
+  x.spProjects=[{id:projectSpId,title:'Verified small project'}];
+  const dashed=child.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,
+    '$1-$2-$3-$4-$5');
+  x.spActive=[{id:'sp-linked-task',title:'Child A',projectId:projectSpId,
+    notes:'alf-notion-page-id:'+dashed,isDone:false,
+    timeEstimate:5400000,dueDay:'2026-11-18',subTaskIds:[]}];
+  const f=fixture(x);
+  const plan={links:{
+    projects:new Map([[small,projectSpId]]),
+    tasks:new Map([[child,'sp-linked-task']])
+  }};
+  return {x,f,plan};
+}
+test('Notion moves a linked top-level task to Inbox using native SP project move',async()=>{
+  const o=linkedTaskProjectFixture();
+  const init=await run('alfGraphSyncTaskProjects',o.f.api,o.x,o.plan);
+  assert.equal(init.anchored,1);
+  o.x.tasks[0].projects=[];
+  o.f.api.request=async(uri,opts)=>{
+    o.f.events.push(['notion',uri,opts.method,opts.body]);
+    if(opts.method==='GET'&&uri.endsWith('/pages/'+child))
+      return row(child,'Child A',['مهمة'],null);
+    throw new Error('Unexpected Notion task move query');
+  };
+  const moved=await run('alfGraphSyncTaskProjects',o.f.api,o.x,o.plan);
+  assert.equal(moved.updatedSp,1);
+  assert.equal(o.f.tasks[0].projectId,null);
+  assert.equal(moved.writtenNotion,0);
+});
+test('SP top-level task project move patches only the original Notion relation field',async()=>{
+  const o=linkedTaskProjectFixture();
+  await run('alfGraphSyncTaskProjects',o.f.api,o.x,o.plan);
+  o.x.spActive[0].projectId='INBOX_PROJECT';
+  o.f.tasks[0].projectId='INBOX_PROJECT';
+  o.f.api.request=async(uri,opts)=>{
+    o.f.events.push(['notion',uri,opts.method,opts.body]);
+    if(opts.method==='GET')return row(child,'Child A',['مهمة'],small);
+    if(opts.method==='PATCH')return {id:child,object:'page'};
+    throw new Error('Unexpected project move request');
+  };
+  const res=await run('alfGraphSyncTaskProjects',o.f.api,o.x,o.plan);
+  assert.equal(res.writtenNotion,1);
+  const patch=o.f.events.find(e=>e[0]==='notion'&&e[2]==='PATCH');
+  assert.deepEqual(Object.keys(patch[3].properties),['projectProp-id']);
+  assert.equal(patch[3].properties['projectProp-id'].relation.length,0);
+});
+test('a linked subtask cannot be moved by writing parentId via unsafe SP API',async()=>{
+  const o=linkedTaskProjectFixture();
+  o.x.tasks[0].parents=[bundle];
+  o.x.spActive[0].parentId='native-parent';
+  const res=await run('alfGraphSyncTaskProjects',o.f.api,o.x,o.plan);
+  assert.equal(res.skipped,1);
+  assert.equal(res.updatedSp,0);
+  assert.equal(res.writtenNotion,0);
+});
+test('Notion task project changed again after graph scan cannot trigger a stale SP move',async()=>{
+  const o=linkedTaskProjectFixture();
+  await run('alfGraphSyncTaskProjects',o.f.api,o.x,o.plan);
+  o.x.tasks[0].projects=[];
+  o.f.api.request=async(uri,opts)=>{
+    o.f.events.push(['notion',uri,opts.method,opts.body]);
+    if(opts.method==='GET'&&uri.endsWith('/pages/'+child))
+      return row(child,'Child A',['مهمة'],small);
+    throw new Error('Unexpected stale Notion project query');
+  };
+  const res=await run('alfGraphSyncTaskProjects',o.f.api,o.x,o.plan);
+  assert.equal(res.conflicts,1);
+  assert.equal(res.updatedSp,0);
+  assert.equal(o.f.tasks[0].projectId,'sp-linked-project');
 });
 test('linked SP task completion updates exactly its original Notion Status, not another field',async()=>{
   const x=sample();
@@ -202,6 +573,95 @@ test('linked SP task completion updates exactly its original Notion Status, not 
   assert.deepEqual(Object.keys(patches[0][3].properties),['statusProp-id']);
   assert.equal(patches[0][3].properties['statusProp-id'].status.name,'Done');
   assert.equal(f.events.filter(e=>e[0]==='updateTask').length,0);
+});
+test('status changes on old links beyond the first eight reconcile in both directions',async()=>{
+  const x=sample();
+  const ids=Array.from({length:24},(_,i)=>(100+i).toString(16).padStart(32,'0'));
+  x.tasks=ids.map(id=>({...x.tasks[1],id,status:'Not started'}));
+  x.spActive=ids.map((id,i)=>({id:'task-'+i,notes:'alf-notion-page-id:'+id,
+    isDone:false,subTaskIds:[]}));
+  const f=fixture(x);
+  const plan={links:{tasks:new Map(ids.map((id,i)=>[id,'task-'+i]))}};
+  assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).anchored,24);
+  x.tasks[23].status='Done';
+  x.spActive[17].isDone=true;f.tasks[17].isDone=true;
+  f.api.request=async(uri,opts)=>{
+    assert.ok(uri.endsWith(ids[17]));
+    if(opts.method==='GET')return {id:ids[17],object:'page',
+      parent:{data_source_id:board},properties:{Status:{type:'status',status:{name:'Not started'}}}};
+    assert.equal(opts.method,'PATCH');
+    assert.equal(opts.body.properties['statusProp-id'].status.name,'Done');
+    return {id:ids[17],object:'page'};
+  };
+  const result=await run('alfGraphSyncStatuses',f.api,x,plan);
+  assert.equal(result.updated,1);assert.equal(result.written,1);
+  assert.equal(f.tasks[23].isDone,true);assert.equal(result.errors,0);
+  x.spActive[23].isDone=true;x.tasks[23].status='Not started';
+  assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).updated,1);
+  assert.equal(f.tasks[23].isDone,false);
+  x.spActive[23].isDone=false;x.tasks[23].status='Planned';
+  assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).errors,0);
+  assert.equal(JSON.parse(f.saved.get('alf-graph-status-v1-'+ids[23])).notionStatus,'Planned');
+  x.tasks[23].status='Done';
+  assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).updated,1);
+  x.spActive[23].isDone=true;x.tasks[23].status='cancelled';
+  assert.equal((await run('alfGraphSyncStatuses',f.api,x,plan)).updated,1);
+  assert.equal(f.tasks[23].isDone,false);
+});
+test('fast status polling reconciles exact linked Notion Done and reopening without waiting for full graph',async()=>{
+  const x=sample();
+  x.spActive=[{id:'sp-fast',notes:'alf-notion-page-id:'+child,
+    title:'Child A',isDone:false,subTaskIds:[]}];
+  const f=fixture(x);
+  f.saved.set('alf-mapping-v2',JSON.stringify(mapping()));
+  f.saved.set(run('alfGraphTaskLinkKey',child),JSON.stringify({
+    version:1,notionId:child,spId:'sp-fast'}));
+  f.saved.set('alf-graph-status-v1-'+child,JSON.stringify({
+    version:1,notionId:child,spId:'sp-fast',sourceId:board,
+    spDone:false,notionStatus:'Not started'}));
+  f.api.getSecret=async k=>k==='alf-auto-graph-local-enabled-v1'?'enabled':
+    k==='alf-notion-token'?'ntn_FAKE_TEST_ONLY':null;
+  const page=row(child,'Child A',['مهمة']);
+  page.properties.Status.status.name='Done';
+  f.api.request=async(uri,opts)=>{
+    if(uri.endsWith('/query'))return {results:[page],has_more:false};
+    if(opts.method==='GET'&&uri.endsWith(child))return page;
+    throw new Error('Unexpected Notion request');
+  };
+  let stats=await run('alfFastStatusRunOnce',f.api,{sinceMs:0});
+  assert.equal(stats.updated,1);
+  assert.equal(stats.errors,0);
+  assert.equal(f.tasks[0].isDone,true);
+  assert.equal(JSON.parse(f.saved.get('alf-graph-status-v1-'+child)).notionStatus,'Done');
+  page.properties.Status.status.name='Not started';
+  stats=await run('alfFastStatusRunOnce',f.api,{sinceMs:0});
+  assert.equal(stats.updated,1);
+  assert.equal(f.tasks[0].isDone,false);
+  assert.equal(JSON.parse(f.saved.get('alf-graph-status-v1-'+child)).spDone,false);
+  page.properties.Status.status.name='In progress';
+  stats=await run('alfFastStatusRunOnce',f.api,{sinceMs:0});
+  assert.equal(stats.updated,0);
+  assert.equal(stats.anchored,1);
+  assert.equal(f.tasks[0].isDone,false);
+});
+test('fast status polling never adopts a marker without an exact independent link',async()=>{
+  const x=sample();
+  x.spActive=[{id:'sp-fast',notes:'alf-notion-page-id:'+child,
+    title:'Child A',isDone:false,subTaskIds:[]}];
+  const f=fixture(x);
+  f.saved.set('alf-mapping-v2',JSON.stringify(mapping()));
+  f.api.getSecret=async k=>k==='alf-auto-graph-local-enabled-v1'?'enabled':
+    k==='alf-notion-token'?'ntn_FAKE_TEST_ONLY':null;
+  const page=row(child,'Child A',['مهمة']);
+  page.properties.Status.status.name='Done';
+  f.api.request=async(uri)=>{
+    assert.ok(uri.endsWith('/query'));
+    return {results:[page],has_more:false};
+  };
+  const stats=await run('alfFastStatusRunOnce',f.api,{sinceMs:0});
+  assert.equal(stats.updated,0);
+  assert.equal(f.tasks[0].isDone,false);
+  assert.equal(f.events.filter(x=>x[0]==='updateTask').length,0);
 });
 test('simultaneous divergent Notion/SP completion changes are a conflict, never overwrite',async()=>{
   const x=sample();
@@ -357,6 +817,92 @@ test('SP v20 absent optional task fields do not falsely block exact unchanged ta
   assert.equal(anchor.notionStatus,'Not started');
   assert.equal(anchor.spDone,false);
 });
+test('a new running task exports with its latest time and preserves increments during the POST',async()=>{
+  const x=sample();
+  x.projects=[];x.tasks=[];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  x.spActive=[{id:'running-new',title:'Running work session',
+    created:200,projectId:'INBOX_PROJECT',dueDay:'2026-11-30',
+    notes:'',timeSpent:60000,timeEstimate:0,isDone:false,subTaskIds:[]}];
+  const f=fixture(x);
+  const plan=await run('alfGraphPlan',f.api,x);
+  f.tasks[0].timeSpent=120000;
+  const originalRequest=f.api.request;
+  f.api.request=async(uri,opts)=>{
+    const result=await originalRequest(uri,opts);
+    if(opts.method==='POST')f.tasks[0].timeSpent=180000;
+    return result;
+  };
+  const sent=await run('alfGraphApplyRemote',f.api,x,plan,'');
+  assert.equal(sent.tasks,1);
+  assert.equal(sent.skipped,0);
+  const post=f.events.find(e=>e[0]==='notion'&&e[2]==='POST');
+  assert.equal(post[3].properties['الوقت الفعلي'].number,120000/3600000);
+  assert.equal(post[3].properties['يوم التنفيذ'].date.start,'2026-11-30');
+  const intent=JSON.parse(f.saved.get('alf-graph-task-export-v1-running-new'));
+  assert.equal(intent.status,'committed');
+  const anchor=JSON.parse(f.saved.get('alf-graph-time-v1-'+intent.notionId));
+  assert.equal(anchor.spMs,120000);
+  assert.equal(anchor.notionNumber,120000/3600000);
+  assert.equal(f.tasks[0].timeSpent-anchor.spMs,60000);
+  await run('alfGraphApplyRemote',f.api,x,plan,'');
+  assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='POST').length,1);
+});
+test('copying a Notion-linked SP task repairs inherited marker and exports an independent same-title Notion page',async()=>{
+  const x=sample();
+  x.projects=[];
+  x.tasks=[{...x.tasks[1],projects:[],parents:[]}];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  const marker=run('alfGraphMarker',child);
+  x.spActive=[
+    {id:'original',title:'Child A',projectId:'INBOX_PROJECT',
+      created:100,notes:marker,isDone:false,subTaskIds:[]},
+    {id:'copy',title:'Child A',projectId:'INBOX_PROJECT',
+      created:200,notes:'Some user notes\n'+marker,isDone:false,subTaskIds:[]}
+  ];
+  const f=fixture(x);
+  f.saved.set(run('alfGraphTaskLinkKey',child),JSON.stringify({
+    version:1,notionId:child,spId:'original'}));
+  const before=await run('alfGraphPlan',f.api,x);
+  assert.equal(before.links.tasks.size,0,'the duplicate claim blocks even the original');
+  assert.equal(before.exportsTasks.length,0,'the clone inherited an existing identity');
+  const secrets=new Map([
+    ['alf-auto-graph-local-enabled-v1','enabled'],
+    ['alf-auto-graph-cutover-v1',JSON.stringify({version:1,sinceMs:150})]
+  ]);
+  f.api.getSecret=async k=>secrets.get(k)||null;
+  f.api.setSecret=async(k,v)=>secrets.set(k,v);
+  const inventory=async()=>({...x,spActive:f.tasks.map(t=>({...t}))});
+  const engine=run('alfCreateAutoGraphSync',f.api,{inventory});
+  const res=await engine.runOnce();
+  assert.equal(res.errors,0);
+  assert.equal(res.copiedMarkers.repaired,1);
+  assert.equal(f.tasks[0].notes,marker,'the original identity is unchanged');
+  assert.ok(f.tasks[1].notes.startsWith('Some user notes\n'),
+    'human notes are retained when the copy gets a new Notion identity');
+  assert.equal(f.tasks[1].notes.includes(marker),false);
+  const posts=f.events.filter(e=>e[0]==='notion'&&e[2]==='POST');
+  assert.equal(posts.length,1);
+  assert.equal(posts[0][3].properties['المصدر'].title[0].text.content,'Child A');
+  const copiedIntent=JSON.parse(f.saved.get('alf-graph-task-export-v1-copy'));
+  assert.equal(copiedIntent.status,'committed');
+  assert.notEqual(copiedIntent.notionId,child);
+  assert.ok(f.tasks[1].notes.includes(run('alfGraphMarker',copiedIntent.notionId)));
+  const again=await engine.runOnce();
+  assert.equal(again.copiedMarkers.repaired,0);
+  assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='POST').length,1,
+    'a second full graph cycle never creates a duplicate Notion page');
+});
+test('a copied-looking marker without a verified older original stays untouched',async()=>{
+  const x=sample();
+  x.projects=[];x.tasks=[{...x.tasks[1],projects:[],parents:[]}];
+  x.spActive=[{id:'only-copy',title:'Something',created:200,
+    projectId:'INBOX_PROJECT',notes:run('alfGraphMarker',child)}];
+  const f=fixture(x);
+  const result=await run('alfGraphRepairCopiedMarkers',f.api,x,150);
+  assert.equal(result.repaired,0);
+  assert.equal(f.events.filter(e=>e[0]==='updateTask').length,0);
+});
 test('enabled automatic engine exports the newest eligible SP Inbox task without a manual button',async()=>{
   const x=sample();
   x.projects=[];x.tasks=[];
@@ -383,6 +929,32 @@ test('enabled automatic engine exports the newest eligible SP Inbox task without
   assert.equal(next.written,0);
   assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='POST').length,1);
 });
+test('an SP task created during the graph cooldown is queued and exported on the next allowed pulse',async()=>{
+  const x=sample();
+  x.projects=[];x.tasks=[];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  const f=fixture(x);
+  const secrets=new Map([
+    ['alf-auto-graph-local-enabled-v1','enabled'],
+    ['alf-auto-graph-cutover-v1',JSON.stringify({version:1,sinceMs:100})]
+  ]);
+  f.api.getSecret=async k=>secrets.get(k)||null;
+  f.api.setSecret=async(k,v)=>secrets.set(k,v);
+  const inv=async()=>({...x,spActive:f.tasks.map(t=>({...t}))});
+  const engine=run('alfCreateAutoGraphSync',f.api,{inventory:inv,
+    probe:async()=>null,localCooldownMs:20,intervalMs:1000000});
+  await engine.heartbeat(true);
+  f.tasks.push({id:'created-during-cooldown',title:'My new task',
+    created:200,projectId:'INBOX_PROJECT',notes:'',isDone:false,
+    subTaskIds:[],timeSpent:0,timeEstimate:0});
+  await engine.heartbeat(true);
+  assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='POST').length,0);
+  await new Promise(resolve=>setTimeout(resolve,30));
+  await engine.heartbeat();
+  assert.equal(f.events.filter(e=>e[0]==='notion'&&e[2]==='POST').length,1,
+    'queued local change bypasses the Notion-only edit signature');
+  assert.equal(JSON.parse(f.saved.get('alf-graph-task-export-v1-created-during-cooldown')).status,'committed');
+});
 test('automatic graph activation never imports years of pre-existing records',async()=>{
   const x=sample();
   x.projects=[];x.tasks=[];
@@ -407,6 +979,94 @@ test('automatic graph activation never imports years of pre-existing records',as
   assert.equal(posts.length,1);
   assert.equal(posts[0][3].properties['المصدر'].title[0].text.content,
     'New task after activation');
+});
+test('duplicate same-day Notion candidates cannot slip through one native write batch',async()=>{
+  const x=sample();
+  x.projects=[];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  x.tasks=[uid('a'),uid('b')].map(id=>{
+    const p=row(id,'الحمد',['عادة','مهمة'],null);
+    p.properties['يوم التنفيذ'].date.start='2026-11-21';
+    return run('alfGraphItem',p,mapping());
+  });
+  const f=fixture(x);
+  const snapshot=await run('alfGraphPlan',f.api,x);
+  assert.equal(snapshot.tasks.length,2,'both candidates were absent during scan');
+  const imported=await run('alfGraphApplyLocal',f.api,x,snapshot,{maxWrites:6});
+  assert.equal(imported.tasks,1);
+  assert.equal(imported.skipped,1,'the second collides at the write boundary');
+  assert.equal(f.tasks.length,1);
+  assert.equal(f.tasks[0].dueDay,'2026-11-21');
+});
+test('two different dated original occurrences can coexist without title deduplication',async()=>{
+  const x=sample();
+  x.projects=[];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  x.tasks=[['a','2026-11-20'],['b','2026-11-21']].map(([key,day])=>{
+    const p=row(uid(key),'الحمد',['عادة','مهمة'],null);
+    p.properties['يوم التنفيذ'].date.start=day;
+    return run('alfGraphItem',p,mapping());
+  });
+  const f=fixture(x);
+  const p=await run('alfGraphPlan',f.api,x);
+  const out=await run('alfGraphApplyLocal',f.api,x,p,{maxWrites:6});
+  assert.equal(out.tasks,2);
+  assert.deepEqual(f.tasks.map(t=>t.dueDay),['2026-11-20','2026-11-21']);
+});
+test('historical Notion backfill includes old projects and completed tasks without SP reverse-exporting old work',async()=>{
+  const x=sample();
+  x.projects=[{...x.projects[0],createdAt:100}];
+  x.tasks=[{...x.tasks[0],createdAt:100,status:'Done',due:null},
+    {...x.tasks[1],createdAt:100,status:'Not started'}];
+  const f=fixture(x);
+  const plan=await run('alfGraphPlan',f.api,x);
+  const backfill=run('alfGraphOnlyNewEntities',plan,Date.now()-1000,{
+    includeHistoricalNotion:true,spProjectIdsBefore:new Set()});
+  assert.equal(backfill.projects.length,1);
+  assert.equal(backfill.tasks.length,2);
+  const created=await run('alfGraphApplyLocal',f.api,x,backfill,{maxWrites:6});
+  assert.equal(created.projects,1);
+  assert.equal(created.tasks,2);
+  const completed=f.tasks.find(t=>t.title==='Bundle A');
+  assert.equal(completed.isDone,true);
+  assert.equal(completed.dueDay,null,'undated old work must not be planned today');
+  const anchor=JSON.parse(f.saved.get('alf-graph-status-v1-'+bundle));
+  assert.equal(anchor.spDone,true);
+  const replay=await run('alfGraphPlan',f.api,{
+    ...x,spProjects:f.projects,spActive:f.tasks});
+  assert.equal(replay.tasks.length,0,'already imported old work must not repeat');
+  assert.equal(replay.projects.length,0);
+});
+test('52 dated historical Notion rows import in nine bounded batches without duplicates',async()=>{
+  const x=sample();
+  x.projects=[];
+  x.spProjects=[{id:'INBOX_PROJECT',title:'Inbox'}];
+  x.tasks=Array.from({length:52},(_,i)=>({
+    id:i.toString(16).padStart(32,'0'),title:'Historical '+i,
+    kinds:['مهمة'],projects:[],parents:[],createdAt:100,
+    status:i===0?'In progress':'Done',
+    due:i===0?'2026-11-21':i===1?null:'2020-01-01',
+    estimateMs:null
+  }));
+  const f=fixture(x);
+  for(let cycle=0;cycle<9;cycle++){
+    const current={...x,spActive:f.tasks};
+    const plan=await run('alfGraphPlan',f.api,current);
+    const backlog=run('alfGraphOnlyNewEntities',plan,Date.now()-1000,{
+      includeHistoricalNotion:true});
+    const result=await run('alfGraphApplyLocal',f.api,current,backlog,
+      {maxWrites:6});
+    assert.ok(result.tasks<=6,'writes per cycle are bounded');
+  }
+  assert.equal(f.tasks.length,52);
+  assert.equal(f.tasks.filter(t=>t.isDone).length,51);
+  assert.equal(f.tasks[0].dueDay,'2026-11-21');
+  assert.equal(f.tasks[1].dueDay,null);
+  const finalPlan=await run('alfGraphPlan',f.api,{...x,spActive:f.tasks});
+  assert.equal(finalPlan.tasks.length,0);
+  assert.equal(finalPlan.exportsTasks.length,0,
+    'historical Notion imports must not be sent back as newly created SP work');
+  assert.equal(f.events.some(event=>event[0]==='notion'),false);
 });
 test('new Notion task may bring only its older required small project, never all old projects',async()=>{
   const x=sample();
@@ -435,6 +1095,16 @@ test('recent Notion task created just before enabling device sync is recovered w
   const p=run('alfGraphOnlyNewEntities',plan,now-1000);
   assert.equal(p.tasks.length,1);
   assert.equal(p.tasks[0].title,'Recent task');
+});
+test('brand-new SP project without optional created timestamp is synced after one-token baseline',()=>{
+  const plan={projects:[],tasks:[],exportsTasks:[],exportsProjects:[
+    {spId:'old-project',title:'Old pre-connection project',createdAt:null},
+    {spId:'new-project',title:'New after connection',createdAt:null}
+  ]};
+  const p=run('alfGraphOnlyNewEntities',plan,Date.now()-1000,{
+    spProjectIdsBefore:new Set(['old-project'])});
+  assert.equal(p.exportsProjects.length,1);
+  assert.equal(p.exportsProjects[0].spId,'new-project');
 });
 test('Notion incremental timestamp probe only reads original sources with pinned work filter',async()=>{
   const x=sample();const f=fixture(x);
@@ -516,6 +1186,40 @@ test('historical Notion actual time is preserved and new SP time is added as a d
     {minPushGapMs:0});
   assert.equal(next.written,1);
   assert.equal(x.page.properties['الوقت الفعلي'].number,2.083333);
+});
+test('running time may advance while linked Notion page is read without blocking its update',async()=>{
+  const x=trackedTimeFixture({spMs:90000});
+  const req=x.f.api.request;
+  x.f.api.request=async(uri,opts)=>{
+    const r=await req(uri,opts);
+    if(opts.method==='GET')x.f.tasks[0].timeSpent=120000;
+    return r;
+  };
+  const result=await run('alfGraphSyncTrackedTime',x.f.api,x.x,x.plan,{minPushGapMs:0});
+  assert.equal(result.conflicts,0);
+  assert.equal(result.written,1);
+  assert.equal(x.page.properties['الوقت الفعلي'].number,0.033333);
+  assert.equal(JSON.parse(x.f.saved.get('alf-graph-time-v1-'+child)).spMs,120000);
+});
+test('unchanged historical links do not exhaust the remote time reconciliation budget',async()=>{
+  const x=trackedTimeFixture({spMs:90000});
+  const links=new Map();
+  for(let i=0;i<10;i++){
+    const id=(i+100).toString(16).padStart(32,'a');
+    const spId='stable-'+i;
+    const page=row(id,'Stable '+i,['مهمة'],small);
+    x.x.tasks.push(run('alfGraphItem',page,mapping()));
+    const t={id:spId,title:'Stable '+i,notes:run('alfGraphMarker',id),
+      projectId:'INBOX_PROJECT',timeSpent:1000,isDone:false,subTaskIds:[]};
+    x.x.spActive.push(t);x.f.tasks.push({...t});links.set(id,spId);
+    x.f.saved.set('alf-graph-time-v1-'+id,JSON.stringify({version:1,
+      notionId:id,spId,sourceId:board,spMs:1000,notionNumber:1000/3600000,lastPushedAt:0}));
+  }
+  links.set(child,'sp-linked-time');
+  const result=await run('alfGraphSyncTrackedTime',x.f.api,x.x,{links:{tasks:links}},{max:1,minPushGapMs:0});
+  assert.equal(result.unchanged,10);
+  assert.equal(result.written,1);
+  assert.equal(x.patches,1);
 });
 test('manual Notion correction beats timer increments; no overwriting',async()=>{
   const x=trackedTimeFixture({spMs:90000});
